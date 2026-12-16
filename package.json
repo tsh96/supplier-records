@@ -18,6 +18,7 @@
     "lint:fix": "eslint . --fix",
     "db:migrate:local": "node scripts/d1-migrate.mjs --local",
     "db:migrate:remote": "node scripts/d1-migrate.mjs",
+    "db:seed:local": "node scripts/seed-local.mjs",
     "postinstall": "simple-git-hooks"
   },
   "dependencies": {

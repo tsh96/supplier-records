@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import AppSpinner from './AppSpinner.vue'
 
-defineProps<{
+const props = defineProps<{
   label: string
   value: string
   hint?: string
@@ -10,10 +11,28 @@ defineProps<{
   /** The value shown may change shortly, once a load or a save finishes. */
   updating?: boolean
 }>()
+
+/**
+ * A number shrinks to fit its tile instead of being cut off: its width in em
+ * is estimated (tabular digits and signs about 0.62em, separators about 0.3em) and the
+ * font sized against the tile's width. Text, such as a name, stays full size
+ * and truncates.
+ */
+const fitted = computed(() => {
+  if (!/^[-−+]?[\d,.]+$/.test(props.value))
+    return undefined
+  let ems = 0
+  for (const char of props.value) {
+    ems += /[\d+−-]/.test(char)
+      ? 0.62
+      : 0.3
+  }
+  return { fontSize: `clamp(0.6875rem, calc(94cqi / ${ems.toFixed(2)}), 1.25rem)` }
+})
 </script>
 
 <template>
-  <div class="card min-w-0 px-4 py-3.5" :aria-busy="loading || updating || undefined">
+  <div class="card @container min-w-0 px-4 py-3.5" :aria-busy="loading || updating || undefined">
     <div class="flex items-center gap-1.5 text-xs font-medium text-zinc-500 dark:text-zinc-400">
       <slot name="icon" />
       <span class="min-w-0 truncate">{{ label }}</span>
@@ -32,7 +51,7 @@ defineProps<{
       <span class="sr-only">Loading</span>
     </template>
     <template v-else>
-      <div class="mt-1.5 truncate text-xl font-semibold tracking-tight tabular">
+      <div class="mt-1.5 h-7 truncate text-xl leading-7 font-semibold tracking-tight tabular" :style="fitted" :title="fitted ? value : undefined">
         {{ value }}
       </div>
       <div v-if="hint" class="mt-0.5 truncate text-xs text-zinc-500 dark:text-zinc-400">

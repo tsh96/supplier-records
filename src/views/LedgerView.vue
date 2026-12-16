@@ -422,7 +422,7 @@ const statusOptions = [
       <StatTile label="Invoiced" :value="formatCents(totals.invoiced)" :hint="scopeLabel" :loading="firstLoad" :updating="loading || reloading" />
       <StatTile label="Paid" :value="formatCents(totals.paid)" :hint="scopeLabel" :loading="firstLoad" :updating="loading || reloading" />
       <StatTile label="Unpaid invoices" :value="formatCents(totals.unpaidAmount)" :hint="plural(totals.unpaidCount, 'invoice')" :loading="firstLoad" :updating="loading || reloading" />
-      <StatTile label="Shown" :value="String(rows.length)" :hint="`of ${plural(account.recordCount, 'record')}`" :loading="firstLoad" :updating="loading || reloading" />
+      <StatTile label="Shown" :value="rows.length.toLocaleString('en-US')" :hint="`of ${plural(account.recordCount, 'record')}`" :loading="firstLoad" :updating="loading || reloading" />
     </div>
 
     <!-- Records -->

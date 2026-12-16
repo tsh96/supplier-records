@@ -46,6 +46,7 @@ pnpm dev
 | `pnpm typecheck` | 检查前端、Worker 和配置文件的类型 |
 | `pnpm lint` | ESLint（`pnpm lint:fix` 自动修复） |
 | `pnpm build` | 类型检查并构建到 `.cloudflare/output` |
+| `pnpm db:seed:local [条数]` | 在本地开发服务器（`pnpm dev` 运行中）生成测试数据，三个账本共 100 万条（默认）。会替换全部本地数据，只对本机地址运行 |
 
 ## 首次部署到 Cloudflare
 
