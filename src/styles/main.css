@@ -1,11 +1,108 @@
-html,
-body,
-#app {
-  height: 100%;
-  margin: 0;
-  padding: 0;
+@import 'tailwindcss';
+
+@theme {
+  --font-sans: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', 'PingFang SC',
+    'Microsoft YaHei', sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', 'Cascadia Mono', Menlo, Consolas, monospace;
 }
 
-html.dark {
-  background: #121212;
+@layer base {
+  html {
+    color-scheme: light dark;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    @apply bg-zinc-50 text-zinc-900 antialiased dark:bg-zinc-950 dark:text-zinc-100;
+  }
+
+  ::selection {
+    @apply bg-indigo-500/20;
+  }
+
+  /* Native date pickers: quieter calendar icon that brightens on hover. */
+  input[type='date']::-webkit-calendar-picker-indicator {
+    opacity: 0.45;
+    cursor: pointer;
+  }
+  input[type='date']:hover::-webkit-calendar-picker-indicator {
+    opacity: 0.9;
+  }
+
+  dialog::backdrop {
+    background: rgb(9 9 11 / 0.45);
+    backdrop-filter: blur(2px);
+  }
+}
+
+@layer components {
+  .card {
+    @apply rounded-xl border border-zinc-200/80 bg-white shadow-xs dark:border-zinc-800 dark:bg-zinc-900;
+  }
+
+  .btn {
+    @apply inline-flex h-9 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-lg px-3 text-sm font-medium whitespace-nowrap transition-colors select-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500 disabled:pointer-events-none disabled:opacity-50;
+  }
+  .btn-sm {
+    @apply h-8 rounded-md px-2.5 text-[13px];
+  }
+  .btn-icon {
+    @apply w-9 px-0;
+  }
+  .btn-sm.btn-icon {
+    @apply w-8;
+  }
+  .btn-primary {
+    @apply bg-zinc-900 text-white hover:bg-zinc-700 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-white;
+  }
+  .btn-secondary {
+    @apply border border-zinc-200 bg-white text-zinc-800 shadow-xs hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100 dark:hover:bg-zinc-800;
+  }
+  .btn-ghost {
+    @apply text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100;
+  }
+  .btn-danger {
+    @apply bg-red-600 text-white hover:bg-red-500;
+  }
+
+  .input {
+    @apply h-9 w-full min-w-0 rounded-lg border border-zinc-200 bg-white px-3 text-sm text-zinc-900 shadow-xs transition outline-none placeholder:text-zinc-400 focus:border-indigo-400 focus:ring-3 focus:ring-indigo-500/15 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100 dark:placeholder:text-zinc-500;
+  }
+  .input[aria-invalid='true'] {
+    @apply border-red-400 focus:border-red-400 focus:ring-red-500/15;
+  }
+  select.input {
+    @apply cursor-pointer pr-8;
+  }
+
+  .label {
+    @apply text-xs font-medium text-zinc-500 dark:text-zinc-400;
+  }
+
+  /* Borderless inputs inside ledger table cells: they read as text until touched. */
+  .cell {
+    @apply h-8 w-full min-w-0 rounded-md border border-transparent bg-transparent px-2 text-sm text-zinc-900 transition-colors outline-none placeholder:text-zinc-300 hover:border-zinc-200 focus:border-indigo-400 focus:bg-white focus:ring-3 focus:ring-indigo-500/15 dark:text-zinc-100 dark:placeholder:text-zinc-600 dark:hover:border-zinc-700 dark:focus:bg-zinc-950;
+  }
+  .cell[aria-invalid='true'] {
+    @apply border-red-400 bg-red-50 dark:bg-red-950/40;
+  }
+  /* An empty date cell stays blank until hovered or focused, instead of showing dd/mm/yyyy on every row. */
+  .cell[data-empty]:not(:hover, :focus) {
+    color: transparent;
+  }
+  .cell[data-empty]:not(:hover, :focus)::-webkit-calendar-picker-indicator {
+    opacity: 0;
+  }
+
+  .nav-link {
+    @apply flex h-9 items-center gap-2.5 rounded-lg px-2.5 text-sm font-medium text-zinc-600 transition-colors hover:bg-zinc-200/60 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100;
+  }
+  .nav-link.router-link-exact-active,
+  .nav-link[aria-current='page'] {
+    @apply bg-white text-zinc-900 shadow-xs ring-1 ring-zinc-200/80 dark:bg-zinc-800 dark:text-zinc-100 dark:ring-zinc-700;
+  }
+}
+
+@utility tabular {
+  font-variant-numeric: tabular-nums;
 }

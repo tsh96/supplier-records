@@ -1,0 +1,137 @@
+import { authenticate, clearedSessionCookie, sessionCookie, tokenMatches, tokenProblem } from './auth.ts'
+import * as db from './db.ts'
+import { errorResponse, HttpError, json, noContent, readJson } from './http.ts'
+import { importBody, parse, recordCreate, recordPatch, supplierCreate, supplierUpdate } from './schema.ts'
+
+interface Context {
+  request: Request
+  env: Env
+  params: Record<string, string>
+}
+
+interface Route {
+  method: string
+  pattern: URLPattern
+  public?: boolean
+  handle: (ctx: Context) => Promise<Response>
+}
+
+const routes: Route[] = []
+
+function route(method: string, path: string, handle: Route['handle'], options: { public?: boolean } = {}): void {
+  routes.push({
+    method,
+    pattern: new URLPattern({ pathname: `/api${path}` }),
+    handle,
+    ...options,
+  })
+}
+
+// Session
+route('GET', '/session', async () => noContent())
+
+route('POST', '/session', async ({ request, env }) => {
+  const body = await readJson(request) as { token?: unknown }
+  const token = typeof body?.token === 'string'
+    ? body.token.trim()
+    : ''
+  if (!token || !(await tokenMatches(env.AUTH_TOKEN, token))) {
+    // Slow down guessing; the token itself is long enough to make it hopeless.
+    await scheduler.wait(500)
+    throw new HttpError(401, 'That token is not correct.')
+  }
+  return noContent({ 'set-cookie': await sessionCookie(request, env.AUTH_TOKEN) })
+}, { public: true })
+
+route('DELETE', '/session', async ({ request }) => noContent({
+  'set-cookie': clearedSessionCookie(request),
+}), { public: true })
+
+// Data
+route('GET', '/data', async ({ env }) => json(await db.getSnapshot(env.DB)))
+
+route('POST', '/import', async ({ request, env }) => {
+  const data = parse(importBody, await readJson(request))
+  await db.replaceAll(env.DB, data)
+  return json({ suppliers: data.suppliers.length, records: data.records.length })
+})
+
+// Suppliers
+route('POST', '/suppliers', async ({ request, env }) => {
+  const input = parse(supplierCreate, await readJson(request))
+  return json(await db.createSupplier(env.DB, input), { status: 201 })
+})
+
+route('PATCH', '/suppliers/:id', async ({ request, env, params }) => {
+  const { name } = parse(supplierUpdate, await readJson(request))
+  return json(await db.renameSupplier(env.DB, params.id!, name))
+})
+
+route('DELETE', '/suppliers/:id', async ({ env, params }) => {
+  await db.deleteSupplier(env.DB, params.id!)
+  return noContent()
+})
+
+// Records
+route('POST', '/records', async ({ request, env }) => {
+  const input = parse(recordCreate, await readJson(request))
+  return json(await db.createRecord(env.DB, input), { status: 201 })
+})
+
+route('PATCH', '/records/:id', async ({ request, env, params }) => {
+  const patch = parse(recordPatch, await readJson(request))
+  return json(await db.updateRecord(env.DB, params.id!, patch))
+})
+
+route('DELETE', '/records/:id', async ({ env, params }) => {
+  await db.deleteRecord(env.DB, params.id!)
+  return noContent()
+})
+
+async function handleApi(request: Request, env: Env): Promise<Response> {
+  const url = new URL(request.url)
+  const matches = routes.filter(r => r.pattern.test(url))
+  if (matches.length === 0)
+    return errorResponse(404, 'Not found.')
+  const match = matches.find(r => r.method === request.method)
+  if (!match)
+    return errorResponse(405, 'Method not allowed.')
+
+  // SameSite=Strict already stops cross-site cookies; this also refuses
+  // cross-origin writes that carry a bearer token.
+  const origin = request.headers.get('origin')
+  if (request.method !== 'GET' && origin && origin !== url.origin)
+    return errorResponse(403, 'Cross-origin requests are not allowed.')
+
+  const problem = tokenProblem(env.AUTH_TOKEN)
+  if (problem)
+    return errorResponse(503, problem)
+
+  let renew: string | undefined
+  if (!match.public) {
+    const auth = await authenticate(request, env.AUTH_TOKEN)
+    if (!auth.ok)
+      return errorResponse(401, 'Sign in to continue.')
+    renew = auth.renew
+  }
+
+  const params = match.pattern.exec(url)?.pathname.groups ?? {}
+  const response = await match.handle({ request, env, params: params as Record<string, string> })
+  if (renew)
+    response.headers.append('set-cookie', renew)
+  return response
+}
+
+export default {
+  async fetch(request, env) {
+    try {
+      return await handleApi(request, env)
+    }
+    catch (error) {
+      if (error instanceof HttpError)
+        return errorResponse(error.status, error.message)
+      console.error(error)
+      return errorResponse(500, 'Something went wrong on the server.')
+    }
+  },
+} satisfies ExportedHandler<Env>

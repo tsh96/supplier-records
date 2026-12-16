@@ -1,10 +1,15 @@
 .DS_Store
-.vite-ssg-dist
-.vite-ssg-temp
-*.local
-dist
-dev-dist
-dist-ssr
 node_modules
-.idea/
+dist
+*.local
 *.log
+.idea/
+
+# Cloudflare: build output, generated types, local state, secrets
+.cloudflare/
+.wrangler/
+.dev.vars*
+!.dev.vars.example
+.env*
+!.env.example
+*.secrets.env
