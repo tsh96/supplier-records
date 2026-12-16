@@ -192,6 +192,19 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
   return response
 }
 
+function isLocalHost(hostname: string): boolean {
+  return hostname === 'localhost' || hostname.endsWith('.localhost')
+    || hostname === '127.0.0.1' || hostname === '[::1]'
+}
+
+/** What to run when the database lacks the tables: locally, or on the deployed database. */
+function missingSchemaMessage(request: Request): string {
+  const command = isLocalHost(new URL(request.url).hostname)
+    ? 'pnpm db:migrate:local'
+    : 'pnpm db:migrate:remote'
+  return `The database is missing tables this version needs. Run ${command}, then try again.`
+}
+
 export default {
   async fetch(request, env) {
     try {
@@ -201,6 +214,8 @@ export default {
       if (error instanceof HttpError)
         return errorResponse(error.status, error.message)
       console.error(error)
+      if (db.isMissingSchema(error))
+        return errorResponse(503, missingSchemaMessage(request))
       return errorResponse(500, 'Something went wrong on the server.')
     }
   },

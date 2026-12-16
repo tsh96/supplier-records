@@ -2,8 +2,9 @@ import type { Book } from '../../shared/books.ts'
 import type { Account, AccountsResponse, LedgerPage, LedgerRecord, Snapshot, WriteResult } from '../../shared/types.ts'
 import { env } from 'cloudflare:test'
 import { exports } from 'cloudflare:workers'
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { tokenProblem } from '../../server/auth.ts'
+import worker from '../../server/index.ts'
 
 const ORIGIN = 'https://records.example'
 const TOKEN = 'test-token-0123456789'
@@ -833,5 +834,48 @@ describe('views across a book', () => {
     const data = await snapshot()
     expect(data.accounts).toHaveLength(4)
     expect(data.records.map(r => r.id).sort()).toEqual(records.map(r => r.id).sort())
+  })
+})
+
+describe('a database without its tables', () => {
+  // Every statement fails as D1 does when the migrations were never applied.
+  const unmigrated = {
+    prepare: () => env.DB.prepare('SELECT * FROM table_from_a_later_migration'),
+    batch: (statements: D1PreparedStatement[]) => env.DB.batch(statements),
+  } as unknown as D1Database
+
+  function callWith(DB: D1Database, origin = ORIGIN): Promise<Response> {
+    return worker.fetch(new Request(`${origin}/api/accounts`, {
+      headers: { authorization: `Bearer ${TOKEN}` },
+    }), { ...env, DB })
+  }
+
+  // The server logs each failure; keep the test output clean.
+  beforeEach(() => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+  })
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it.each([
+    ['https://records.example', 'pnpm db:migrate:remote'],
+    ['http://localhost:5173', 'pnpm db:migrate:local'],
+  ])('tells %s which migration command to run', async (origin, command) => {
+    const response = await callWith(unmigrated, origin)
+    expect(response.status).toBe(503)
+    expect(await body(response)).toEqual({
+      error: `The database is missing tables this version needs. Run ${command}, then try again.`,
+    })
+  })
+
+  it('keeps other database failures a plain server error', async () => {
+    const locked = {
+      prepare: () => ({}),
+      batch: () => Promise.reject(new Error('D1_ERROR: database is locked')),
+    } as unknown as D1Database
+    const response = await callWith(locked)
+    expect(response.status).toBe(500)
+    expect(await body(response)).toEqual({ error: 'Something went wrong on the server.' })
   })
 })

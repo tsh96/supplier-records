@@ -3,6 +3,18 @@ import type { Account, AccountsResponse, AccountSummary, ExportPage, LedgerPage,
 import { BOOK_INFO } from '../shared/books.ts'
 import { HttpError } from './http.ts'
 
+/**
+ * True when D1 failed because a table or column does not exist: the
+ * migrations have not been applied to this database yet.
+ */
+export function isMissingSchema(error: unknown): boolean {
+  for (let cause = error; cause instanceof Error; cause = cause.cause) {
+    if (/no such (?:table|column)/i.test(cause.message))
+      return true
+  }
+  return false
+}
+
 const ACCOUNT_COLUMNS = 'id, book, name, created_at AS createdAt, updated_at AS updatedAt'
 
 const SUMMARY_COLUMNS = `${ACCOUNT_COLUMNS}, revision, record_count AS recordCount,
