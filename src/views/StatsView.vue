@@ -1,15 +1,19 @@
 <script setup lang="ts">
-import type { LedgerRecord, Supplier } from '../../shared/types.ts'
+import type { SupplierSummary } from '../../shared/types.ts'
+import type { PeriodRow } from '~/lib/queries.ts'
 import { useLocalStorage } from '@vueuse/core'
-import { computed, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import IconChart from '~icons/lucide/chart-column'
 import EmptyState from '~/components/EmptyState.vue'
 import PageHeader from '~/components/PageHeader.vue'
 import SegmentedControl from '~/components/SegmentedControl.vue'
+import SkeletonRows from '~/components/SkeletonRows.vue'
 import StatTile from '~/components/StatTile.vue'
 import { formatCents, formatMonth, plural } from '~/lib/format.ts'
-import { db, supplierById } from '~/lib/store.ts'
-import { monthKey, quarterKey } from '../../shared/dates.ts'
+import { useProgressive } from '~/lib/progressive.ts'
+import { periodTotals } from '~/lib/queries.ts'
+import { db, supplierById, sync } from '~/lib/store.ts'
+import { toast } from '~/lib/toast.ts'
 
 type Metric = 'invoiced' | 'paid'
 type Grain = 'all' | 'year' | 'quarter' | 'month'
@@ -29,24 +33,25 @@ const grainOptions = [
   { value: 'month', label: 'Month' },
 ] as const
 
-function dateOf(record: LedgerRecord): string | null {
-  return metric.value === 'invoiced'
-    ? record.invoiceDate
-    : record.chequeDate
-}
-
-function amountOf(record: LedgerRecord): number {
-  return metric.value === 'invoiced'
-    ? record.invoiceAmount
-    : record.chequeAmount
-}
-
-function periodOf(date: string): string {
+/** The period a month, `YYYY-MM`, falls in. */
+function periodOf(month: string): string {
   if (grain.value === 'year')
-    return date.slice(0, 4)
+    return month.slice(0, 4)
   if (grain.value === 'quarter')
-    return quarterKey(date)
-  return monthKey(date)
+    return `${month.slice(0, 4)}-Q${Math.floor((Number(month.slice(5, 7)) - 1) / 3) + 1}`
+  return month
+}
+
+/** The first and last month of a period. */
+function monthsOf(key: string): [string, string] {
+  if (grain.value === 'year')
+    return [`${key}-01`, `${key}-12`]
+  if (grain.value === 'quarter') {
+    const first = (Number(key.slice(6)) - 1) * 3 + 1
+    const pad = (n: number): string => String(n).padStart(2, '0')
+    return [`${key.slice(0, 4)}-${pad(first)}`, `${key.slice(0, 4)}-${pad(first + 2)}`]
+  }
+  return [key, key]
 }
 
 function periodLabel(key: string): string {
@@ -61,10 +66,12 @@ const periods = computed(() => {
   if (grain.value === 'all')
     return []
   const keys = new Set<string>()
-  for (const record of db.records) {
-    const date = dateOf(record)
-    if (date)
-      keys.add(periodOf(date))
+  for (const month of db.months) {
+    const count = metric.value === 'invoiced'
+      ? month.invoiceCount
+      : month.chequeCount
+    if (count > 0)
+      keys.add(periodOf(month.month))
   }
   return [...keys].sort().reverse()
 })
@@ -75,38 +82,103 @@ watch(periods, (list) => {
     period.value = list[0]!
 }, { immediate: true })
 
-interface Row { supplier: Supplier, amount: number, count: number }
+// All time comes from the totals kept per supplier; a period asks the server,
+// which adds up its months.
+
+const periodRows = ref<{ key: string, rows: PeriodRow[] } | null>(null)
+const periodKey = computed(() => grain.value === 'all' || !periods.value.includes(period.value)
+  ? null
+  : `${metric.value}|${grain.value}|${period.value}`)
+
+/** Requests on their way; a period stays on screen while it is read again. */
+const fetching = ref(0)
+/** The period that could not be loaded, with why. */
+const failed = ref<{ key: string, message: string } | null>(null)
+
+async function loadPeriod(): Promise<void> {
+  const key = periodKey.value
+  if (!key)
+    return
+  const [from, to] = monthsOf(period.value)
+  fetching.value++
+  try {
+    const rows = await periodTotals(metric.value, from, to, db.revision)
+    if (periodKey.value === key) {
+      periodRows.value = { key, rows }
+      failed.value = null
+    }
+  }
+  catch (error) {
+    const message = (error as Error).message
+    if (periodKey.value !== key)
+      return
+    // A period already on screen stays; one that never loaded shows the failure.
+    if (periodRows.value?.key === key)
+      toast(`Could not update statistics: ${message}`, { tone: 'error' })
+    else
+      failed.value = { key, message }
+  }
+  finally {
+    fetching.value--
+  }
+}
+
+watch([
+  periodKey,
+  () => db.revision,
+], loadPeriod, { immediate: true })
+
+function retry(): void {
+  failed.value = null
+  void loadPeriod()
+}
+
+interface Row { supplier: SupplierSummary, amount: number, count: number }
 
 const result = computed(() => {
-  const totals = new Map<string, Row>()
+  let rows: Row[] = []
+  if (grain.value === 'all') {
+    for (const supplier of db.suppliers) {
+      const amount = metric.value === 'invoiced'
+        ? supplier.invoiced
+        : supplier.paid
+      const count = metric.value === 'invoiced'
+        ? supplier.invoiceCount
+        : supplier.chequeCount
+      if (amount !== 0)
+        rows.push({ supplier, amount, count })
+    }
+  }
+  else if (periodRows.value && periodRows.value.key === periodKey.value) {
+    rows = periodRows.value.rows.flatMap((row) => {
+      const supplier = supplierById.value.get(row.supplierId)
+      return supplier
+        ? [
+            { supplier, amount: row.amount, count: row.count },
+          ]
+        : []
+    })
+  }
+  rows.sort((a, b) => b.amount - a.amount)
   let total = 0
-  for (const record of db.records) {
-    const date = dateOf(record)
-    if (!date || (grain.value !== 'all' && periodOf(date) !== period.value))
-      continue
-    const amount = amountOf(record)
-    if (amount === 0)
-      continue
-    const supplier = supplierById.value.get(record.supplierId)
-    if (!supplier)
-      continue
-    const row = totals.get(supplier.id) ?? { supplier, amount: 0, count: 0 }
-    row.amount += amount
-    row.count++
-    totals.set(supplier.id, row)
-    total += amount
+  let count = 0
+  let max = 0
+  for (const row of rows) {
+    total += row.amount
+    count += row.count
+    max = Math.max(max, row.amount)
   }
-  const rows = [
-    ...totals.values(),
-  ].sort((a, b) => b.amount - a.amount)
-  const max = Math.max(0, ...rows.map(r => r.amount))
-  return {
-    rows,
-    total,
-    max,
-    count: rows.reduce((n, r) => n + r.count, 0),
-  }
+  return { rows, total, max, count }
 })
+
+const loadFailed = computed(() => periodKey.value !== null && failed.value?.key === periodKey.value)
+const loading = computed(() => periodKey.value !== null && periodRows.value?.key !== periodKey.value && !loadFailed.value)
+/** All time comes from the totals the server keeps, which catch up once local changes are saved. */
+const updating = computed(() => !loading.value && (fetching.value > 0 || (periodKey.value === null && sync.pending > 0)))
+
+// Thousands of suppliers render a couple of hundred rows at a time.
+const { limit, sentinel } = useProgressive({ step: 200, reset: periodKey })
+const shownRows = computed(() => result.value.rows.slice(0, limit.value))
 
 const scope = computed(() => grain.value === 'all'
   ? 'All time'
@@ -146,9 +218,9 @@ function barWidth(amount: number): string {
     </div>
 
     <div class="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-3">
-      <StatTile :label="metric === 'invoiced' ? 'Total invoiced' : 'Total paid'" :value="formatCents(result.total)" :hint="scope" />
-      <StatTile label="Suppliers" :value="String(result.rows.length)" :hint="plural(result.count, 'record')" />
-      <StatTile class="max-lg:col-span-2" label="Largest" :value="largest ? largest.supplier.name : '—'" :hint="largest ? `${formatCents(largest.amount)} · ${share(largest.amount)}` : ''" />
+      <StatTile :label="metric === 'invoiced' ? 'Total invoiced' : 'Total paid'" :value="loadFailed ? '—' : formatCents(result.total)" :hint="scope" :loading="loading" :updating="updating" />
+      <StatTile label="Suppliers" :value="loadFailed ? '—' : result.rows.length.toLocaleString('en-US')" :hint="loadFailed ? '' : plural(result.count, 'record')" :loading="loading" :updating="updating" />
+      <StatTile class="max-lg:col-span-2" label="Largest" :value="largest ? largest.supplier.name : '—'" :hint="largest ? `${formatCents(largest.amount)} · ${share(largest.amount)}` : ''" :loading="loading" :updating="updating" />
     </div>
 
     <div class="card mt-4 overflow-clip">
@@ -170,7 +242,7 @@ function barWidth(amount: number): string {
           </tr>
         </thead>
         <tbody class="divide-y divide-zinc-100 dark:divide-zinc-800">
-          <tr v-for="row in result.rows" :key="row.supplier.id" class="hover:bg-zinc-50 dark:hover:bg-zinc-800/40 [&>td]:px-4 [&>td]:py-2.5">
+          <tr v-for="row in shownRows" :key="row.supplier.id" class="hover:bg-zinc-50 dark:hover:bg-zinc-800/40 [&>td]:px-4 [&>td]:py-2.5">
             <td class="max-w-0 truncate">
               <RouterLink :to="`/suppliers/${row.supplier.id}`" class="font-medium hover:underline" :title="`${row.supplier.name}: ${plural(row.count, 'record')}`">
                 {{ row.supplier.name }}
@@ -188,6 +260,11 @@ function barWidth(amount: number): string {
               {{ share(row.amount) }}
             </td>
           </tr>
+          <tr v-if="shownRows.length < result.rows.length" :ref="sentinel" aria-hidden="true">
+            <td colspan="4" class="text-center text-xs text-zinc-500">
+              …
+            </td>
+          </tr>
         </tbody>
         <tfoot>
           <tr class="border-t border-zinc-200 bg-zinc-50/80 font-semibold dark:border-zinc-800 dark:bg-zinc-800/30 [&>td]:px-4 [&>td]:py-2.5">
@@ -202,6 +279,18 @@ function barWidth(amount: number): string {
           </tr>
         </tfoot>
       </table>
+      <SkeletonRows v-else-if="loading" :rows="6" :label="`Loading statistics for ${scope}…`" />
+      <div v-else-if="loadFailed" class="flex flex-col items-center px-6 py-10 text-center text-sm" role="alert">
+        <p class="font-medium">
+          Could not load statistics for {{ scope }}
+        </p>
+        <p class="mt-1 text-zinc-500 dark:text-zinc-400">
+          {{ failed?.message }}
+        </p>
+        <button type="button" class="btn btn-secondary mt-4" @click="retry">
+          Try again
+        </button>
+      </div>
       <EmptyState v-else title="Nothing in this period" :description="`No ${metric === 'invoiced' ? 'invoice' : 'cheque'} amounts are dated in ${scope}.`">
         <template #icon>
           <IconChart class="size-5" />

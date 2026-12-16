@@ -1,50 +1,159 @@
 <script setup lang="ts">
-import type { LedgerRecord, Supplier } from '../../shared/types.ts'
-import { computed, ref } from 'vue'
+import type { LedgerRecord, SupplierSummary } from '../../shared/types.ts'
+import type { PendingSearch } from '~/lib/queries.ts'
+import { refDebounced } from '@vueuse/core'
+import { computed, ref, watch } from 'vue'
 import IconCheck from '~icons/lucide/circle-check'
 import IconSearch from '~icons/lucide/search'
+import AppSpinner from '~/components/AppSpinner.vue'
 import EmptyState from '~/components/EmptyState.vue'
+import LoadingState from '~/components/LoadingState.vue'
 import PageHeader from '~/components/PageHeader.vue'
+import SkeletonRows from '~/components/SkeletonRows.vue'
 import StatTile from '~/components/StatTile.vue'
 import { formatCents, formatDate, plural } from '~/lib/format.ts'
-import { pendingTotals, recordsBySupplier, suppliersByName } from '~/lib/store.ts'
+import { useProgressive } from '~/lib/progressive.ts'
+import { loadPending, PENDING_PER_SUPPLIER, pendingOf, searchPending, sortPending } from '~/lib/queries.ts'
+import { supplierById, suppliersByName, sync, totals } from '~/lib/store.ts'
 import { daysBetween, today } from '../../shared/dates.ts'
-import { isPending } from '../../shared/types.ts'
 
 interface Group {
-  supplier: Supplier
-  records: LedgerRecord[]
+  supplier: SupplierSummary
+  /** Undefined while loading. */
+  records: LedgerRecord[] | undefined
+  count: number
   amount: number
 }
 
 const query = ref('')
+const search = refDebounced(computed(() => query.value.trim()), 300)
 const todayDate = today()
 
-const groups = computed<Group[]>(() => {
-  const q = query.value.trim().toLowerCase()
-  const result: Group[] = []
-  for (const supplier of suppliersByName.value) {
-    const records = (recordsBySupplier.value.get(supplier.id) ?? []).filter(isPending)
-    if (records.length === 0)
-      continue
-    if (q && !supplier.name.toLowerCase().includes(q) && !records.some(r => `${r.invoiceNo}\n${r.remark}`.toLowerCase().includes(q)))
-      continue
-    records.sort((a, b) => (a.invoiceDate ?? '9999').localeCompare(b.invoiceDate ?? '9999'))
-    result.push({
-      supplier,
-      records,
-      amount: records.reduce((sum, r) => sum + r.invoiceAmount, 0),
-    })
+// Without a search: every supplier owed money, by name, with its pending
+// invoices loaded as its group scrolls into view.
+
+const owed = computed(() => suppliersByName.value.filter(s => s.pendingCount > 0))
+const { limit, sentinel } = useProgressive({ step: 25 })
+const shownSuppliers = computed(() => owed.value.slice(0, limit.value))
+
+/** Loading the invoices of the suppliers on screen failed; they offer a retry. */
+const loadFailed = ref(false)
+
+function loadShown(): void {
+  loadFailed.value = false
+  loadPending(shownSuppliers.value).catch(() => {
+    loadFailed.value = true
+  })
+}
+
+watch([shownSuppliers, search], ([, q]) => {
+  if (!q)
+    loadShown()
+}, { immediate: true })
+
+// With a search: the server finds matching invoices across all suppliers.
+
+const results = ref<PendingSearch & { query: string } | null>(null)
+const searching = ref(false)
+/** The search that failed, with why. */
+const searchError = ref<{ query: string, message: string } | null>(null)
+const searchFailed = computed(() => !!search.value && searchError.value?.query === search.value)
+/** From the first keystroke until the results for what was typed are in. */
+const searchBusy = computed(() => {
+  const typed = query.value.trim()
+  if (!typed || (typed === search.value && searchFailed.value))
+    return false
+  return typed !== search.value || searching.value || results.value?.query !== typed
+})
+/** The results on screen are for an earlier search, while the next one runs. */
+const staleResults = computed(() => !!search.value && !!results.value && results.value.query !== search.value)
+
+async function runSearch(q: string): Promise<void> {
+  searchError.value = null
+  if (!q) {
+    results.value = null
+    return
   }
-  return result
+  searching.value = true
+  try {
+    const found = await searchPending(q)
+    if (search.value === q)
+      results.value = { ...found, query: q }
+  }
+  catch (error) {
+    if (search.value === q) {
+      // Earlier results would read as the answer to this search.
+      results.value = null
+      searchError.value = { query: q, message: (error as Error).message }
+    }
+  }
+  finally {
+    if (search.value === q)
+      searching.value = false
+  }
+}
+watch(search, runSearch)
+
+const groups = computed<Group[]>(() => {
+  if (!search.value) {
+    return shownSuppliers.value.map(supplier => ({
+      supplier,
+      records: pendingOf(supplier),
+      count: supplier.pendingCount,
+      amount: supplier.pendingAmount,
+    }))
+  }
+  const found = results.value
+  if (!found)
+    return []
+  const bySupplier = new Map<string, LedgerRecord[]>()
+  for (const record of found.records) {
+    let list = bySupplier.get(record.supplierId)
+    if (!list)
+      bySupplier.set(record.supplierId, list = [])
+    list.push(record)
+  }
+  const list: Group[] = []
+  for (const [id, records] of bySupplier) {
+    const supplier = supplierById.value.get(id)
+    if (supplier) {
+      list.push({
+        supplier,
+        records: sortPending(records),
+        count: records.length,
+        amount: records.reduce((sum, r) => sum + r.invoiceAmount, 0),
+      })
+    }
+  }
+  const rank = new Map(suppliersByName.value.map((s, i) => [s.id, i]))
+  return list.sort((a, b) => rank.get(a.supplier.id)! - rank.get(b.supplier.id)!)
 })
 
+/** A search's totals are not known until its results are in. */
+const tilesLoading = computed(() => !!search.value && !results.value && !searchFailed.value)
+/** Without a search the totals come from the server, so they catch up once local changes are saved. */
+const tilesUpdating = computed(() => query.value.trim()
+  ? searchBusy.value
+  : sync.pending > 0)
+
+const hasMore = computed(() => !search.value && shownSuppliers.value.length < owed.value.length)
+
+const unpaid = computed(() => search.value
+  ? {
+      amount: groups.value.reduce((sum, g) => sum + g.amount, 0),
+      count: groups.value.reduce((sum, g) => sum + g.count, 0),
+    }
+  : { amount: totals.value.pendingAmount, count: totals.value.pendingCount })
+
 const oldest = computed(() => {
+  if (!search.value)
+    return totals.value.oldestPending
   let date: string | null = null
   for (const group of groups.value) {
-    const first = group.records[0]?.invoiceDate
-    if (first && (!date || first < date))
-      date = first
+    for (const record of group.records ?? []) {
+      if (record.invoiceDate && (!date || record.invoiceDate < date))
+        date = record.invoiceDate
+    }
   }
   return date
 })
@@ -82,27 +191,42 @@ function ledgerLink(group: Group, record?: LedgerRecord): string {
     <PageHeader title="Pending invoices" subtitle="Invoices without a cheque date, across all years" />
 
     <div class="mt-5 grid grid-cols-2 gap-3 lg:grid-cols-3">
-      <StatTile label="Unpaid amount" :value="formatCents(pendingTotals.amount)" :hint="plural(pendingTotals.count, 'invoice')" />
-      <StatTile label="Suppliers owed" :value="String(groups.length)" :hint="query ? 'matching the search' : 'with unpaid invoices'" />
-      <StatTile class="max-lg:col-span-2" label="Oldest unpaid" :value="oldest ? formatDate(oldest) : '—'" :hint="oldest ? `${daysBetween(oldest, todayDate)} days ago` : ''" />
+      <StatTile label="Unpaid amount" :value="searchFailed ? '—' : formatCents(unpaid.amount)" :hint="searchFailed ? '' : plural(unpaid.count, 'invoice')" :loading="tilesLoading" :updating="tilesUpdating" />
+      <StatTile label="Suppliers owed" :value="searchFailed ? '—' : (search ? groups.length : totals.owed).toLocaleString()" :hint="search ? 'matching the search' : 'with unpaid invoices'" :loading="tilesLoading" :updating="tilesUpdating" />
+      <StatTile class="max-lg:col-span-2" label="Oldest unpaid" :value="oldest ? formatDate(oldest) : '—'" :hint="oldest ? `${daysBetween(oldest, todayDate)} days ago` : ''" :loading="tilesLoading" :updating="tilesUpdating" />
     </div>
 
-    <label v-if="pendingTotals.count" class="relative mt-4 block sm:w-80">
-      <span class="sr-only">Search pending invoices</span>
-      <IconSearch class="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-zinc-400" />
-      <input v-model="query" type="search" class="input pl-9" placeholder="Search supplier, invoice or remark">
-    </label>
+    <div v-if="totals.pendingCount" class="mt-4 flex flex-wrap items-center gap-3">
+      <label class="relative block w-full sm:w-80">
+        <span class="sr-only">Search pending invoices</span>
+        <IconSearch class="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-zinc-400" />
+        <input v-model="query" type="search" class="input pl-9" placeholder="Search supplier, invoice or remark">
+      </label>
+      <span v-if="searchBusy && groups.length" class="flex animate-appear items-center gap-1.5 text-xs text-zinc-500 dark:text-zinc-400" role="status">
+        <AppSpinner class="size-3.5" /> Searching…
+      </span>
+      <span v-else-if="search && results?.truncated" class="text-xs text-zinc-500 dark:text-zinc-400">
+        Showing the first {{ results.records.length.toLocaleString() }} matches; narrow the search to see the rest.
+      </span>
+    </div>
 
-    <div v-if="groups.length" class="mt-4 space-y-4">
+    <div v-if="groups.length" class="mt-4 space-y-4 transition-opacity" :class="{ 'opacity-60': staleResults }" :aria-busy="staleResults || undefined">
       <section v-for="group in groups" :key="group.supplier.id" class="card overflow-clip">
         <header class="flex items-center gap-3 border-b border-zinc-100 px-4 py-3 dark:border-zinc-800">
           <RouterLink :to="ledgerLink(group)" class="min-w-0 flex-1 truncate font-semibold hover:underline">
             {{ group.supplier.name }}
           </RouterLink>
-          <span class="text-xs text-zinc-500 dark:text-zinc-400">{{ plural(group.records.length, 'invoice') }}</span>
+          <span class="text-xs text-zinc-500 dark:text-zinc-400">{{ plural(group.count, 'invoice') }}</span>
           <span class="font-semibold tabular">{{ formatCents(group.amount) }}</span>
         </header>
-        <ul class="divide-y divide-zinc-100 dark:divide-zinc-800">
+        <div v-if="!group.records && loadFailed" class="flex items-center justify-between gap-3 px-4 py-3 text-sm text-zinc-500" role="alert">
+          Could not load these invoices.
+          <button type="button" class="btn btn-secondary btn-sm" @click="loadShown">
+            Try again
+          </button>
+        </div>
+        <SkeletonRows v-else-if="!group.records" :rows="Math.min(group.count, 3)" :label="`Loading the invoices of ${group.supplier.name}…`" />
+        <ul v-else class="divide-y divide-zinc-100 dark:divide-zinc-800">
           <li v-for="record in group.records" :key="record.id">
             <RouterLink
               :to="ledgerLink(group, record)"
@@ -117,14 +241,40 @@ function ledgerLink(group: Group, record?: LedgerRecord): string {
               <span class="text-right font-medium tabular max-sm:order-2">{{ formatCents(record.invoiceAmount) }}</span>
             </RouterLink>
           </li>
+          <li v-if="!search && group.count > group.records.length" class="px-4 py-2.5 text-xs text-zinc-500 dark:text-zinc-400">
+            The oldest {{ PENDING_PER_SUPPLIER }} are shown.
+            <RouterLink :to="ledgerLink(group)" class="font-medium text-indigo-600 hover:underline dark:text-indigo-400">
+              Open the ledger
+            </RouterLink>
+            for all {{ group.count.toLocaleString() }}.
+          </li>
         </ul>
       </section>
+      <div v-if="hasMore" :ref="sentinel" class="py-4 text-center text-xs text-zinc-500" aria-hidden="true">
+        Loading more suppliers…
+      </div>
+    </div>
+
+    <div v-else-if="searchFailed" class="card mt-4 flex flex-col items-center px-6 py-10 text-center text-sm" role="alert">
+      <p class="font-medium">
+        The search did not go through
+      </p>
+      <p class="mt-1 text-zinc-500 dark:text-zinc-400">
+        {{ searchError?.message }}
+      </p>
+      <button type="button" class="btn btn-secondary mt-4" @click="runSearch(search)">
+        Try again
+      </button>
+    </div>
+
+    <div v-else-if="searchBusy" class="card mt-4">
+      <LoadingState label="Searching…" />
     </div>
 
     <div v-else class="card mt-4">
       <EmptyState
-        :title="query ? 'Nothing matches this search' : 'All invoices are paid'"
-        :description="query ? undefined : 'Invoices without a cheque date will show up here.'"
+        :title="search ? 'Nothing matches this search' : 'All invoices are paid'"
+        :description="search ? undefined : 'Invoices without a cheque date will show up here.'"
       >
         <template #icon>
           <IconCheck class="size-5" />

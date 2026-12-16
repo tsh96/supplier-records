@@ -6,7 +6,8 @@ import IconOverview from '~icons/lucide/layout-dashboard'
 import IconPlus from '~icons/lucide/plus'
 import IconSearch from '~icons/lucide/search'
 import IconSettings from '~icons/lucide/settings'
-import { pendingBySupplier, pendingTotals, suppliersByName } from '~/lib/store.ts'
+import { useProgressive } from '~/lib/progressive.ts'
+import { suppliersByName, totals } from '~/lib/store.ts'
 import { ui } from '~/lib/ui.ts'
 import SyncIndicator from './SyncIndicator.vue'
 
@@ -17,6 +18,9 @@ const suppliers = computed(() => {
     ? suppliersByName.value.filter(s => s.name.toLowerCase().includes(q))
     : suppliersByName.value
 })
+// Thousands of suppliers render a few hundred at a time as the list scrolls.
+const { limit, sentinel } = useProgressive({ step: 200, reset: query })
+const shown = computed(() => suppliers.value.slice(0, limit.value))
 const version = __APP_VERSION__
 </script>
 
@@ -37,10 +41,10 @@ const version = __APP_VERSION__
       <RouterLink to="/pending" class="nav-link">
         <IconHourglass class="size-4 opacity-70" /> Pending
         <span
-          v-if="pendingTotals.count"
+          v-if="totals.pendingCount"
           class="ml-auto rounded-full bg-amber-100 px-1.5 text-[11px] font-semibold text-amber-800 tabular dark:bg-amber-500/15 dark:text-amber-300"
-          :title="`${pendingTotals.count} unpaid invoices`"
-        >{{ pendingTotals.count }}</span>
+          :title="`${totals.pendingCount.toLocaleString()} unpaid invoices`"
+        >{{ totals.pendingCount.toLocaleString() }}</span>
       </RouterLink>
       <RouterLink to="/statistics" class="nav-link">
         <IconChart class="size-4 opacity-70" /> Statistics
@@ -67,15 +71,18 @@ const version = __APP_VERSION__
     </div>
 
     <ul class="mt-2 flex-1 space-y-px px-3 pb-3 md:overflow-y-auto" aria-label="Suppliers">
-      <li v-for="supplier in suppliers" :key="supplier.id">
+      <li v-for="supplier in shown" :key="supplier.id">
         <RouterLink :to="`/suppliers/${supplier.id}`" class="nav-link font-normal">
           <span class="min-w-0 flex-1 truncate">{{ supplier.name }}</span>
           <span
-            v-if="pendingBySupplier.get(supplier.id)"
+            v-if="supplier.pendingCount"
             class="shrink-0 text-[11px] font-medium text-amber-700 tabular dark:text-amber-400"
-            :title="`${pendingBySupplier.get(supplier.id)!.count} unpaid`"
-          >{{ pendingBySupplier.get(supplier.id)!.count }}</span>
+            :title="`${supplier.pendingCount} unpaid`"
+          >{{ supplier.pendingCount.toLocaleString() }}</span>
         </RouterLink>
+      </li>
+      <li v-if="shown.length < suppliers.length" :ref="sentinel" class="px-2.5 py-2 text-xs text-zinc-500" aria-hidden="true">
+        …
       </li>
       <li v-if="suppliers.length === 0" class="px-2.5 py-8 text-center text-sm text-zinc-500">
         <template v-if="query">

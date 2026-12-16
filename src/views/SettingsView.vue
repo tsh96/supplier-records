@@ -1,18 +1,20 @@
 <script setup lang="ts">
 import type { BackupSummary, ParsedBackup } from '../../shared/backup.ts'
-import type { BackupFile } from '../../shared/types.ts'
 import { computed, ref, useTemplateRef } from 'vue'
 import IconWarning from '~icons/lucide/circle-exclamation-point'
 import IconDownload from '~icons/lucide/download'
 import IconFileUp from '~icons/lucide/file-up'
 import IconLogOut from '~icons/lucide/log-out'
+import AppSpinner from '~/components/AppSpinner.vue'
 import PageHeader from '~/components/PageHeader.vue'
+import ProgressBar from '~/components/ProgressBar.vue'
 import { ApiError } from '~/lib/api.ts'
 import { confirm } from '~/lib/confirm.ts'
 import { formatCents, formatDate, plural } from '~/lib/format.ts'
-import { db, fetchSnapshot, importSnapshot, signOut, sync } from '~/lib/store.ts'
+import { db, signOut, sync, totals } from '~/lib/store.ts'
 import { toast } from '~/lib/toast.ts'
-import { parseBackup, summarize } from '../../shared/backup.ts'
+import { importBackup, downloadBackup as readBackup } from '~/lib/transfer.ts'
+import { checkSnapshot, parseBackup, summarize } from '../../shared/backup.ts'
 
 const version = __APP_VERSION__
 const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone
@@ -20,29 +22,34 @@ const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone
 // Backup
 
 const downloading = ref(false)
+const downloaded = ref({ done: 0, total: 0 })
 
 function stamp(date: Date): string {
   const pad = (n: number): string => String(n).padStart(2, '0')
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}${pad(date.getMinutes())}`
 }
 
+function percent(progress: { done: number, total: number }): string {
+  return progress.total
+    ? `${Math.floor((progress.done / progress.total) * 100)}%`
+    : ''
+}
+
+function fraction(progress: { done: number, total: number }): number | null {
+  return progress.total
+    ? progress.done / progress.total
+    : null
+}
+
 async function downloadBackup(): Promise<void> {
   downloading.value = true
+  downloaded.value = { done: 0, total: 0 }
   try {
-    const snapshot = await fetchSnapshot()
-    const now = new Date()
-    const file: BackupFile = {
-      format: 'supplier-records',
-      version: 2,
-      exportedAt: now.toISOString(),
-      ...snapshot,
-    }
-    const url = URL.createObjectURL(new Blob([
-      JSON.stringify(file, null, 2),
-    ], { type: 'application/json' }))
+    const blob = await readBackup(progress => downloaded.value = progress)
+    const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
     link.href = url
-    link.download = `supplier-records ${stamp(now)}.json`
+    link.download = `supplier-records ${stamp(new Date())}.json`
     link.click()
     setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
@@ -64,6 +71,11 @@ const parsed = ref<ParsedBackup | null>(null)
 const summary = ref<BackupSummary | null>(null)
 const parseError = ref('')
 const importing = ref(false)
+const imported = ref({ done: 0, total: 0 })
+/** Every chunk is sent; the server is swapping the data in. */
+const finishing = computed(() => importing.value && imported.value.total > 0 && imported.value.done >= imported.value.total)
+/** A large file takes a moment to read and check. */
+const reading = ref(false)
 
 const kindLabel = computed(() => parsed.value?.kind === 'legacy'
   ? 'Old app backup (v1)'
@@ -77,8 +89,15 @@ async function onFile(event: Event): Promise<void> {
   if (!file)
     return
   fileName.value = file.name
+  reading.value = true
   try {
-    const result = parseBackup(JSON.parse(await file.text()))
+    const text = await file.text()
+    // Let the reading state paint before parsing holds up the page.
+    await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve)))
+    const result = parseBackup(JSON.parse(text))
+    const problem = checkSnapshot(result.snapshot)
+    if (problem)
+      throw new Error(`This file cannot be imported: ${problem}`)
     parsed.value = result
     summary.value = summarize(result.snapshot)
   }
@@ -86,6 +105,9 @@ async function onFile(event: Event): Promise<void> {
     parseError.value = error instanceof SyntaxError
       ? 'This file is not valid JSON.'
       : (error as Error).message
+  }
+  finally {
+    reading.value = false
   }
 }
 
@@ -101,7 +123,7 @@ function resetImport(): void {
 async function runImport(): Promise<void> {
   if (!parsed.value || !summary.value)
     return
-  const current = `${plural(db.suppliers.length, 'supplier')} and ${plural(db.records.length, 'record')}`
+  const current = `${plural(db.suppliers.length, 'supplier')} and ${plural(totals.value.records, 'record')}`
   const ok = await confirm({
     title: 'Replace all data?',
     message: `Everything stored now (${current}) is replaced by the ${plural(summary.value.suppliers, 'supplier')} and ${plural(summary.value.records, 'record')} in this file, on every device.`,
@@ -111,8 +133,9 @@ async function runImport(): Promise<void> {
   if (!ok)
     return
   importing.value = true
+  imported.value = { done: 0, total: 0 }
   try {
-    await importSnapshot(parsed.value.snapshot)
+    await importBackup(parsed.value.snapshot, progress => imported.value = progress)
     toast(`Imported ${plural(summary.value.suppliers, 'supplier')} and ${plural(summary.value.records, 'record')}`, { tone: 'success' })
     resetImport()
   }
@@ -155,8 +178,18 @@ async function onSignOut(): Promise<void> {
         Download every supplier and record as a JSON file. Keep one before large changes.
       </p>
       <button type="button" class="btn btn-secondary mt-4" :disabled="downloading" @click="downloadBackup">
-        <IconDownload class="size-4" /> {{ downloading ? 'Preparing…' : 'Download backup' }}
+        <AppSpinner v-if="downloading" class="size-4" />
+        <IconDownload v-else class="size-4" />
+        {{ downloading ? `Preparing… ${percent(downloaded)}` : 'Download backup' }}
       </button>
+      <ProgressBar v-if="downloading" class="mt-3 max-w-sm" :value="fraction(downloaded)" label="Preparing the backup">
+        <template v-if="downloaded.total">
+          {{ downloaded.done.toLocaleString('en-US') }} of {{ downloaded.total.toLocaleString('en-US') }} records
+        </template>
+        <template v-else>
+          Starting…
+        </template>
+      </ProgressBar>
     </section>
 
     <section class="card mt-4 p-5">
@@ -171,11 +204,16 @@ async function onSignOut(): Promise<void> {
         Old-app dates are read in this device's time zone ({{ timeZone }}). Import from a device set to the time zone the records were entered in.
       </p>
 
-      <label class="btn btn-secondary mt-4">
-        <IconFileUp class="size-4" /> Choose file…
-        <input ref="file" type="file" accept="application/json,.json" class="sr-only" @change="onFile">
+      <label class="btn btn-secondary mt-4" :class="{ 'pointer-events-none opacity-50': reading || importing }">
+        <AppSpinner v-if="reading" class="size-4" />
+        <IconFileUp v-else class="size-4" />
+        {{ reading ? 'Reading file…' : 'Choose file…' }}
+        <input ref="file" type="file" accept="application/json,.json" class="sr-only" :disabled="reading || importing" @change="onFile">
       </label>
       <span v-if="fileName" class="ml-3 text-sm text-zinc-500">{{ fileName }}</span>
+      <p v-if="reading" class="sr-only" role="status">
+        Reading and checking {{ fileName }}…
+      </p>
 
       <p v-if="parseError" class="mt-3 flex items-center gap-1.5 text-sm text-red-600 dark:text-red-400">
         <IconWarning class="size-4" /> {{ parseError }}
@@ -240,12 +278,24 @@ async function onSignOut(): Promise<void> {
         </ul>
         <div class="mt-4 flex flex-wrap gap-2">
           <button type="button" class="btn btn-danger" :disabled="importing" @click="runImport">
-            {{ importing ? 'Importing…' : 'Replace all data with this file' }}
+            <AppSpinner v-if="importing" class="size-4" />
+            {{ importing ? (finishing ? 'Finishing…' : `Importing… ${percent(imported)}`) : 'Replace all data with this file' }}
           </button>
           <button type="button" class="btn btn-ghost" :disabled="importing" @click="resetImport">
             Cancel
           </button>
         </div>
+        <ProgressBar v-if="importing" class="mt-3" :value="finishing ? null : fraction(imported)" label="Importing">
+          <template v-if="finishing">
+            Swapping in the new data…
+          </template>
+          <template v-else-if="!imported.total">
+            Starting…
+          </template>
+          <template v-else>
+            Sent {{ imported.done.toLocaleString('en-US') }} of {{ imported.total.toLocaleString('en-US') }} suppliers and records. Keep this page open.
+          </template>
+        </ProgressBar>
       </div>
     </section>
 

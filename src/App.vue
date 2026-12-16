@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import type { Supplier } from '../shared/types.ts'
-import { computed, onMounted } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import IconCloudOff from '~icons/lucide/cloud-off'
-import IconLoader from '~icons/lucide/loader-circle'
 import AppSidebar from './components/AppSidebar.vue'
+import AppSpinner from './components/AppSpinner.vue'
 import ConfirmDialog from './components/ConfirmDialog.vue'
+import RouteProgress from './components/RouteProgress.vue'
 import SupplierDialog from './components/SupplierDialog.vue'
 import ToastHost from './components/ToastHost.vue'
 import { refresh, session, start } from './lib/store.ts'
@@ -20,6 +21,17 @@ const isHome = computed(() => route.name === 'home')
 onMounted(() => {
   void start()
 })
+
+const retrying = ref(false)
+async function retry(): Promise<void> {
+  retrying.value = true
+  try {
+    await refresh()
+  }
+  finally {
+    retrying.value = false
+  }
+}
 
 function onSupplierCreated(supplier: Supplier): void {
   void router.push(`/suppliers/${supplier.id}`)
@@ -38,11 +50,15 @@ function onSupplierCreated(supplier: Supplier): void {
       <p class="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
         {{ session.offline ? 'Check the connection and try again.' : session.error }}
       </p>
-      <button type="button" class="btn btn-secondary mt-4" @click="refresh()">
-        Try again
+      <button type="button" class="btn btn-secondary mt-4" :disabled="retrying" @click="retry">
+        <AppSpinner v-if="retrying" class="size-4" />
+        {{ retrying ? 'Trying…' : 'Try again' }}
       </button>
     </div>
-    <IconLoader v-else class="size-5 animate-spin text-zinc-400" aria-label="Loading" />
+    <p v-else class="flex flex-col items-center gap-3 text-sm text-zinc-500 dark:text-zinc-400" role="status">
+      <AppSpinner class="size-5 text-zinc-400" />
+      <span class="animate-appear">Loading your records…</span>
+    </p>
   </main>
 
   <div v-else class="md:flex">
@@ -55,7 +71,8 @@ function onSupplierCreated(supplier: Supplier): void {
     </main>
   </div>
 
+  <RouteProgress />
   <SupplierDialog v-model:open="ui.newSupplierOpen" @saved="onSupplierCreated" />
   <ConfirmDialog />
-  <ToastHost />
+  <ToastHost :sync-pill="session.ready && !isHome" />
 </template>

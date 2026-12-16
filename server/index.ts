@@ -1,10 +1,11 @@
 import { authenticate, clearedSessionCookie, sessionCookie, tokenMatches, tokenProblem } from './auth.ts'
 import * as db from './db.ts'
 import { errorResponse, HttpError, json, noContent, readJson } from './http.ts'
-import { importBody, parse, recordCreate, recordPatch, supplierCreate, supplierUpdate } from './schema.ts'
+import { importCommit, importRecords, importSuppliers, ledgerScope, parse, pendingSuppliers, recordCreate, recordPatch, statsQuery, supplierCreate, supplierUpdate } from './schema.ts'
 
 interface Context {
   request: Request
+  url: URL
   env: Env
   params: Record<string, string>
 }
@@ -47,16 +48,15 @@ route('DELETE', '/session', async ({ request }) => noContent({
   'set-cookie': clearedSessionCookie(request),
 }), { public: true })
 
-// Data
-route('GET', '/data', async ({ env }) => json(await db.getSnapshot(env.DB)))
+// Suppliers, with the totals kept for each
 
-route('POST', '/import', async ({ request, env }) => {
-  const data = parse(importBody, await readJson(request))
-  await db.replaceAll(env.DB, data)
-  return json({ suppliers: data.suppliers.length, records: data.records.length })
+route('GET', '/suppliers', async ({ url, env }) => {
+  const rev = url.searchParams.get('rev')
+  return json(await db.listSuppliers(env.DB, rev && /^\d+$/.test(rev)
+    ? Number(rev)
+    : null))
 })
 
-// Suppliers
 route('POST', '/suppliers', async ({ request, env }) => {
   const input = parse(supplierCreate, await readJson(request))
   return json(await db.createSupplier(env.DB, input), { status: 201 })
@@ -67,12 +67,15 @@ route('PATCH', '/suppliers/:id', async ({ request, env, params }) => {
   return json(await db.renameSupplier(env.DB, params.id!, name))
 })
 
-route('DELETE', '/suppliers/:id', async ({ env, params }) => {
-  await db.deleteSupplier(env.DB, params.id!)
-  return noContent()
+route('DELETE', '/suppliers/:id', async ({ env, params }) => json(await db.deleteSupplier(env.DB, params.id!)))
+
+route('GET', '/suppliers/:id/records', async ({ url, env, params }) => {
+  const scope = ledgerScope(url.searchParams)
+  return json(await db.ledgerPage(env.DB, params.id!, scope, url.searchParams.get('cursor')))
 })
 
 // Records
+
 route('POST', '/records', async ({ request, env }) => {
   const input = parse(recordCreate, await readJson(request))
   return json(await db.createRecord(env.DB, input), { status: 201 })
@@ -83,8 +86,67 @@ route('PATCH', '/records/:id', async ({ request, env, params }) => {
   return json(await db.updateRecord(env.DB, params.id!, patch))
 })
 
-route('DELETE', '/records/:id', async ({ env, params }) => {
-  await db.deleteRecord(env.DB, params.id!)
+route('DELETE', '/records/:id', async ({ env, params }) => json(await db.deleteRecord(env.DB, params.id!)))
+
+// Views across suppliers
+
+const PENDING_PER_SUPPLIER = 500
+const SEARCH_LIMIT = 1000
+
+/** `?suppliers=["id",…]` for those suppliers' pending records, or `?q=` to search all of them. */
+route('GET', '/pending', async ({ url, env }) => {
+  const q = url.searchParams.get('q')?.trim()
+  if (q)
+    return json(await db.searchPending(env.DB, q.slice(0, 100), SEARCH_LIMIT))
+  let ids: unknown
+  try {
+    ids = JSON.parse(url.searchParams.get('suppliers') ?? '')
+  }
+  catch {
+    throw new HttpError(400, 'Expected suppliers as a JSON array of ids.')
+  }
+  const suppliers = parse(pendingSuppliers, ids)
+  return json({ records: await db.pendingRecords(env.DB, suppliers, PENDING_PER_SUPPLIER) })
+})
+
+route('GET', '/latest', async ({ env }) => json({ records: await db.latestInvoices(env.DB, 8) }))
+
+route('GET', '/stats', async ({ url, env }) => {
+  const { metric, from, to } = statsQuery(url.searchParams)
+  return json({ rows: await db.periodTotals(env.DB, metric, from, to) })
+})
+
+// Backup and import
+
+route('GET', '/export', async ({ url, env }) => {
+  const after = Number(url.searchParams.get('after') ?? 0)
+  if (!Number.isSafeInteger(after) || after < 0)
+    throw new HttpError(400, 'Invalid cursor.')
+  return json(await db.exportPage(env.DB, after, 5000))
+})
+
+route('POST', '/import', async ({ env }) => json({ id: await db.startImport(env.DB) }, { status: 201 }))
+
+route('POST', '/import/:id/suppliers', async ({ request, env, params }) => {
+  const { seq, suppliers } = parse(importSuppliers, await readJson(request))
+  await db.importSuppliers(env.DB, params.id!, seq, suppliers)
+  return noContent()
+})
+
+route('POST', '/import/:id/records', async ({ request, env, params }) => {
+  const { seq, records } = parse(importRecords, await readJson(request))
+  await db.importRecords(env.DB, params.id!, seq, records)
+  return noContent()
+})
+
+route('POST', '/import/:id/commit', async ({ request, env, params }) => {
+  const expected = parse(importCommit, await readJson(request))
+  await db.commitImport(env.DB, params.id!, expected)
+  return json(expected)
+})
+
+route('DELETE', '/import/:id', async ({ env, params }) => {
+  await db.abortImport(env.DB, params.id!)
   return noContent()
 })
 
@@ -116,7 +178,12 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
   }
 
   const params = match.pattern.exec(url)?.pathname.groups ?? {}
-  const response = await match.handle({ request, env, params: params as Record<string, string> })
+  const response = await match.handle({
+    request,
+    url,
+    env,
+    params: params as Record<string, string>,
+  })
   if (renew)
     response.headers.append('set-cookie', renew)
   return response

@@ -4,6 +4,24 @@
   --font-sans: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', 'PingFang SC',
     'Microsoft YaHei', sans-serif;
   --font-mono: ui-monospace, 'SF Mono', 'Cascadia Mono', Menlo, Consolas, monospace;
+
+  /* Loading states fade in after a short pause, so a wait that ends quickly shows nothing. */
+  --animate-appear: appear 200ms ease-out 150ms both;
+  --animate-indeterminate: indeterminate 1.2s ease-in-out infinite;
+
+  @keyframes appear {
+    from {
+      opacity: 0;
+    }
+  }
+  @keyframes indeterminate {
+    from {
+      transform: translateX(-100%);
+    }
+    to {
+      transform: translateX(250%);
+    }
+  }
 }
 
 @layer base {

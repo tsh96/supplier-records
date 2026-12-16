@@ -153,6 +153,30 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+/** The first problem that would make the server refuse a snapshot, or null. */
+export function checkSnapshot(snapshot: Snapshot): string | null {
+  const supplierIds = new Set<string>()
+  const names = new Set<string>()
+  for (const supplier of snapshot.suppliers) {
+    const name = supplier.name.trim().toLowerCase()
+    if (supplierIds.has(supplier.id))
+      return `Two suppliers have the id ${supplier.id}.`
+    if (names.has(name))
+      return `Two suppliers are named "${supplier.name.trim()}".`
+    supplierIds.add(supplier.id)
+    names.add(name)
+  }
+  const recordIds = new Set<string>()
+  for (const record of snapshot.records) {
+    if (recordIds.has(record.id))
+      return `Two records have the id ${record.id}.`
+    if (!supplierIds.has(record.supplierId))
+      return `Record ${record.id} belongs to an unknown supplier.`
+    recordIds.add(record.id)
+  }
+  return null
+}
+
 export interface BackupSummary {
   suppliers: number
   records: number

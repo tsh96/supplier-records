@@ -1,58 +1,84 @@
 <script setup lang="ts">
+import type { LedgerRecord } from '../../shared/types.ts'
+import { watchDebounced } from '@vueuse/core'
 import { computed, ref } from 'vue'
 import IconChevronLeft from '~icons/lucide/chevron-left'
 import IconChevronRight from '~icons/lucide/chevron-right'
 import IconStore from '~icons/lucide/store'
+import AppSpinner from '~/components/AppSpinner.vue'
 import EmptyState from '~/components/EmptyState.vue'
 import PageHeader from '~/components/PageHeader.vue'
+import SkeletonRows from '~/components/SkeletonRows.vue'
 import StatTile from '~/components/StatTile.vue'
 import StatusBadge from '~/components/StatusBadge.vue'
 import { formatCents, formatDate, plural } from '~/lib/format.ts'
-import { db, pendingBySupplier, pendingTotals, supplierById } from '~/lib/store.ts'
+import { latestInvoices, latestOf } from '~/lib/queries.ts'
+import { db, supplierById, sync, totals } from '~/lib/store.ts'
 import { ui } from '~/lib/ui.ts'
 import { isPaid } from '../../shared/types.ts'
 
 const year = ref(new Date().getFullYear())
 
 const yearTotals = computed(() => {
-  const prefix = String(year.value)
+  const prefix = `${year.value}-`
   let invoiced = 0
   let paid = 0
   let invoices = 0
   let cheques = 0
-  for (const record of db.records) {
-    if (record.invoiceDate?.startsWith(prefix)) {
-      invoiced += record.invoiceAmount
-      invoices++
-    }
-    if (record.chequeDate?.startsWith(prefix)) {
-      paid += record.chequeAmount
-      cheques++
+  for (const month of db.months) {
+    if (month.month.startsWith(prefix)) {
+      invoiced += month.invoiced
+      paid += month.paid
+      invoices += month.invoiceCount
+      cheques += month.chequeCount
     }
   }
   return { invoiced, paid, invoices, cheques }
 })
 
-const largestUnpaid = computed(() => [
-  ...pendingBySupplier.value.entries(),
-]
-  .map(([id, totals]) => ({
-    supplier: supplierById.value.get(id),
-    ...totals,
-  }))
-  .filter(row => row.supplier)
-  .sort((a, b) => b.amount - a.amount)
+const largestUnpaid = computed(() => db.suppliers
+  .filter(s => s.pendingCount > 0)
+  .sort((a, b) => b.pendingAmount - a.pendingAmount)
   .slice(0, 8))
 
+/** The totals come from the server, so they catch up once local changes are saved. */
+const saving = computed(() => sync.pending > 0)
+
 // Newest invoice dates first; creation order breaks ties. Not by change time: after a migration every row shares one.
-const latest = computed(() => db.records
-  .filter(record => record.invoiceDate)
-  .sort((a, b) => b.invoiceDate!.localeCompare(a.invoiceDate!) || b.createdAt - a.createdAt)
-  .slice(0, 8)
-  .map(record => ({
-    record,
-    supplier: supplierById.value.get(record.supplierId),
-  })))
+const cachedLatest = latestOf(db.revision)
+const latestRecords = ref<LedgerRecord[]>(cachedLatest ?? [])
+const latestState = ref<'loading' | 'ready' | 'error'>(cachedLatest ? 'ready' : 'loading')
+const latestLoading = ref(false)
+
+async function loadLatest(): Promise<void> {
+  latestLoading.value = true
+  try {
+    latestRecords.value = await latestInvoices(db.revision)
+    latestState.value = 'ready'
+  }
+  catch {
+    // A list already shown stays; the next change tries again.
+    if (latestState.value !== 'ready')
+      latestState.value = 'error'
+  }
+  finally {
+    latestLoading.value = false
+  }
+}
+
+function retryLatest(): void {
+  latestState.value = 'loading'
+  void loadLatest()
+}
+
+// Load at once, then again shortly after changes stop.
+void loadLatest()
+watchDebounced(() => db.revision, loadLatest, { debounce: 500 })
+
+const latest = computed(() => latestRecords.value.map(record => ({
+  record,
+  supplier: supplierById.value.get(record.supplierId),
+})))
 </script>
 
 <template>
@@ -73,10 +99,10 @@ const latest = computed(() => db.records
 
     <template v-if="db.suppliers.length">
       <div class="mt-5 grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <StatTile :label="`Invoiced in ${year}`" :value="formatCents(yearTotals.invoiced)" :hint="plural(yearTotals.invoices, 'invoice')" />
-        <StatTile :label="`Paid in ${year}`" :value="formatCents(yearTotals.paid)" :hint="plural(yearTotals.cheques, 'cheque')" />
-        <StatTile label="Unpaid now" :value="formatCents(pendingTotals.amount)" :hint="plural(pendingTotals.count, 'invoice')" />
-        <StatTile label="Suppliers" :value="String(db.suppliers.length)" :hint="plural(db.records.length, 'record')" />
+        <StatTile :label="`Invoiced in ${year}`" :value="formatCents(yearTotals.invoiced)" :hint="plural(yearTotals.invoices, 'invoice')" :updating="saving" />
+        <StatTile :label="`Paid in ${year}`" :value="formatCents(yearTotals.paid)" :hint="plural(yearTotals.cheques, 'cheque')" :updating="saving" />
+        <StatTile label="Unpaid now" :value="formatCents(totals.pendingAmount)" :hint="plural(totals.pendingCount, 'invoice')" :updating="saving" />
+        <StatTile label="Suppliers" :value="db.suppliers.length.toLocaleString()" :hint="plural(totals.records, 'record')" :updating="saving" />
       </div>
 
       <div class="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2">
@@ -90,14 +116,14 @@ const latest = computed(() => db.records
             </RouterLink>
           </header>
           <ul v-if="largestUnpaid.length" class="divide-y divide-zinc-100 dark:divide-zinc-800">
-            <li v-for="row in largestUnpaid" :key="row.supplier!.id">
-              <RouterLink :to="`/suppliers/${row.supplier!.id}`" class="flex items-center gap-3 px-4 py-2.5 text-sm hover:bg-zinc-50 dark:hover:bg-zinc-800/40">
+            <li v-for="row in largestUnpaid" :key="row.id">
+              <RouterLink :to="`/suppliers/${row.id}`" class="flex items-center gap-3 px-4 py-2.5 text-sm hover:bg-zinc-50 dark:hover:bg-zinc-800/40">
                 <span class="min-w-0 flex-1">
-                  <span class="block truncate font-medium">{{ row.supplier!.name }}</span>
-                  <span class="block text-xs text-zinc-500 sm:hidden dark:text-zinc-400">{{ plural(row.count, 'invoice') }}</span>
+                  <span class="block truncate font-medium">{{ row.name }}</span>
+                  <span class="block text-xs text-zinc-500 sm:hidden dark:text-zinc-400">{{ plural(row.pendingCount, 'invoice') }}</span>
                 </span>
-                <span class="text-xs text-zinc-500 max-sm:hidden dark:text-zinc-400">{{ plural(row.count, 'invoice') }}</span>
-                <span class="text-right font-medium tabular sm:w-28">{{ formatCents(row.amount) }}</span>
+                <span class="text-xs text-zinc-500 max-sm:hidden dark:text-zinc-400">{{ plural(row.pendingCount, 'invoice') }}</span>
+                <span class="text-right font-medium tabular sm:w-28">{{ formatCents(row.pendingAmount) }}</span>
               </RouterLink>
             </li>
           </ul>
@@ -107,12 +133,23 @@ const latest = computed(() => db.records
         </section>
 
         <section class="card overflow-clip">
-          <header class="border-b border-zinc-100 px-4 py-3 dark:border-zinc-800">
+          <header class="flex items-center justify-between border-b border-zinc-100 px-4 py-3 dark:border-zinc-800">
             <h2 class="text-sm font-semibold">
               Latest invoices
             </h2>
+            <span v-if="latestLoading && latestState === 'ready'" class="animate-appear text-zinc-400" title="Updating…">
+              <AppSpinner class="size-3.5" />
+              <span class="sr-only">Updating</span>
+            </span>
           </header>
-          <ul v-if="latest.length" class="divide-y divide-zinc-100 dark:divide-zinc-800">
+          <SkeletonRows v-if="latestState === 'loading'" :rows="5" label="Loading the latest invoices…" />
+          <div v-else-if="latestState === 'error'" class="px-4 py-8 text-center text-sm text-zinc-500" role="alert">
+            <p>Could not load the latest invoices.</p>
+            <button type="button" class="btn btn-secondary btn-sm mt-3" @click="retryLatest">
+              Try again
+            </button>
+          </div>
+          <ul v-else-if="latest.length" class="divide-y divide-zinc-100 dark:divide-zinc-800">
             <li v-for="{ record, supplier } in latest" :key="record.id">
               <RouterLink :to="`/suppliers/${record.supplierId}?year=${record.invoiceDate!.slice(0, 4)}`" class="flex items-center gap-3 px-4 py-2.5 text-sm hover:bg-zinc-50 dark:hover:bg-zinc-800/40">
                 <span class="min-w-0 flex-1">

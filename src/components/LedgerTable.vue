@@ -10,6 +10,8 @@ import MoneyInput from './MoneyInput.vue'
 defineProps<{
   rows: LedgerRecord[]
   totals: { invoiced: number, paid: number }
+  /** The first records are on their way: placeholder rows stand in for them. */
+  loading?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -20,6 +22,8 @@ const emit = defineEmits<{
   focusRow: [id: string]
   blurRow: [id: string]
 }>()
+
+const skeleton = [62, 45, 70, 52, 38, 58]
 
 function onFocusOut(event: FocusEvent, id: string): void {
   const row = event.currentTarget as HTMLElement
@@ -209,6 +213,26 @@ function dotTitle(record: LedgerRecord): string {
           </td>
         </tr>
       </TransitionGroup>
+      <tbody v-if="loading && !rows.length" class="animate-appear" role="status">
+        <tr class="sr-only">
+          <td colspan="9">
+            Loading records…
+          </td>
+        </tr>
+        <tr v-for="(width, i) in skeleton" :key="i" aria-hidden="true" class="[&>td]:border-b [&>td]:border-zinc-100 [&>td]:px-3 [&>td]:py-3.5 dark:[&>td]:border-zinc-800/70">
+          <td class="pl-4!">
+            <span class="block size-1.5 rounded-full bg-zinc-200 dark:bg-zinc-700" />
+          </td>
+          <td><span class="block h-3 w-20 animate-pulse rounded bg-zinc-200/80 dark:bg-zinc-700/60" /></td>
+          <td><span class="block h-3 animate-pulse rounded bg-zinc-200/80 dark:bg-zinc-700/60" :style="{ width: `${width}%` }" /></td>
+          <td><span class="ml-auto block h-3 w-16 animate-pulse rounded bg-zinc-200/80 dark:bg-zinc-700/60" /></td>
+          <td><span class="block h-3 w-20 animate-pulse rounded bg-zinc-100 dark:bg-zinc-800" /></td>
+          <td><span class="block h-3 w-3/5 animate-pulse rounded bg-zinc-100 dark:bg-zinc-800" /></td>
+          <td><span class="ml-auto block h-3 w-16 animate-pulse rounded bg-zinc-100 dark:bg-zinc-800" /></td>
+          <td><span class="block h-3 animate-pulse rounded bg-zinc-100 dark:bg-zinc-800" :style="{ width: `${width - 20}%` }" /></td>
+          <td />
+        </tr>
+      </tbody>
       <tfoot v-if="rows.length">
         <tr class="text-sm font-semibold tabular [&>td]:bg-zinc-50/80 [&>td]:px-3 [&>td]:py-2.5 dark:[&>td]:bg-zinc-800/30">
           <td colspan="3" class="text-xs font-medium text-zinc-500 dark:text-zinc-400">

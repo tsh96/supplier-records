@@ -3,6 +3,10 @@ import IconCheck from '~icons/lucide/circle-check'
 import IconAlert from '~icons/lucide/circle-exclamation-point'
 import IconX from '~icons/lucide/x'
 import { dismissToast, toasts } from '~/lib/toast.ts'
+import SyncPill from './SyncPill.vue'
+
+/** Show saving and offline states here, for screens without the sidebar. */
+defineProps<{ syncPill?: boolean }>()
 </script>
 
 <template>
@@ -35,5 +39,6 @@ import { dismissToast, toasts } from '~/lib/toast.ts'
         </button>
       </div>
     </TransitionGroup>
+    <SyncPill v-if="syncPill" />
   </div>
 </template>

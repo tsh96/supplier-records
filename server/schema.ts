@@ -1,3 +1,4 @@
+import type { LedgerScope } from '../shared/types.ts'
 import { z } from 'zod'
 import { isValidDate } from '../shared/dates.ts'
 import { HttpError } from './http.ts'
@@ -41,23 +42,76 @@ export const recordPatch = z.object(recordFields).partial().refine(
   'Nothing to update.',
 )
 
-export const importBody = z.object({
-  suppliers: z.array(z.object({
-    id,
-    name: supplierName,
-    createdAt: timestamp,
-    updatedAt: timestamp,
-  })).max(10_000),
-  records: z.array(z.object({
-    id,
-    supplierId: id,
-    ...recordFields,
-    createdAt: timestamp,
-    updatedAt: timestamp,
-  })).max(500_000),
+const importedSupplier = z.object({
+  id,
+  name: supplierName,
+  createdAt: timestamp,
+  updatedAt: timestamp,
 })
 
-export type ImportBody = z.infer<typeof importBody>
+const importedRecord = z.object({
+  id,
+  supplierId: id,
+  ...recordFields,
+  createdAt: timestamp,
+  updatedAt: timestamp,
+})
+
+/** Chunks of an import, numbered from 1 in the order they are sent. */
+const seq = z.int().min(1)
+
+export const importSuppliers = z.object({
+  seq,
+  suppliers: z.array(importedSupplier).min(1).max(5000),
+})
+export const importRecords = z.object({
+  seq,
+  records: z.array(importedRecord).min(1).max(5000),
+})
+export const importCommit = z.object({
+  suppliers: z.int().nonnegative(),
+  records: z.int().nonnegative(),
+})
+
+export const pendingSuppliers = z.array(id).min(1).max(50)
+
+/** The scope of `GET /api/suppliers/:id/records`: `?year=YYYY|all`, or `?field=invoice|cheque&from=&to=`. */
+export function ledgerScope(params: URLSearchParams): LedgerScope {
+  const year = params.get('year')
+  const from = params.get('from') || null
+  const to = params.get('to') || null
+  if (year && year !== 'all') {
+    if (!/^\d{4}$/.test(year))
+      throw new HttpError(400, 'Expected year as YYYY.')
+    return {
+      kind: 'year',
+      year: Number(year),
+    }
+  }
+  if (!from && !to)
+    return { kind: 'all' }
+  const field = params.get('field') ?? 'invoice'
+  if (field !== 'invoice' && field !== 'cheque')
+    throw new HttpError(400, 'Expected field to be invoice or cheque.')
+  for (const date of [from, to]) {
+    if (date && !isValidDate(date))
+      throw new HttpError(400, 'Expected dates as YYYY-MM-DD.')
+  }
+  return { kind: 'range', field, from, to }
+}
+
+const MONTH = /^\d{4}-(?:0[1-9]|1[0-2])$/
+
+export function statsQuery(params: URLSearchParams): { metric: 'invoiced' | 'paid', from: string, to: string } {
+  const metric = params.get('metric')
+  const from = params.get('from') ?? ''
+  const to = params.get('to') ?? ''
+  if (metric !== 'invoiced' && metric !== 'paid')
+    throw new HttpError(400, 'Expected metric to be invoiced or paid.')
+  if (!MONTH.test(from) || !MONTH.test(to))
+    throw new HttpError(400, 'Expected months as YYYY-MM.')
+  return { metric, from, to }
+}
 
 /** Parses with a schema, turning failures into a readable 400 message. */
 export function parse<T extends z.ZodType>(schema: T, data: unknown): z.infer<T> {

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import IconKey from '~icons/lucide/key-round'
+import AppSpinner from '~/components/AppSpinner.vue'
 import { ApiError } from '~/lib/api.ts'
 import { session, signIn } from '~/lib/store.ts'
 
@@ -63,6 +64,7 @@ async function submit(): Promise<void> {
       </p>
 
       <button type="submit" class="btn btn-primary mt-5 w-full" :disabled="busy || !token.trim()">
+        <AppSpinner v-if="busy" class="size-4" />
         {{ busy ? 'Signing in…' : 'Sign in' }}
       </button>
     </form>

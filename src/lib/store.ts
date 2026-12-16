@@ -1,15 +1,22 @@
 // The app's data and its sync with the server.
 //
+// The browser keeps the supplier list, with the totals the server keeps for
+// each supplier and month, and loads records only for the ledger on screen.
 // Every change is applied to local state first, so the UI never waits on the
 // network. Writes then go to the server one at a time, in order, and are
 // retried while the network or server is down. Edits to one record are
 // batched for a moment so typing does not send a request per keystroke.
-// Fresh data is pulled on start and whenever the window regains focus, which
-// is how changes made on another device show up.
+//
+// Each write returns the revision of the database before and after it. While
+// those follow on from the revision the browser holds, nothing else changed
+// in between and the write's answer is all there is to know. When they do
+// not, or when the window regains focus, the supplier list is fetched again;
+// that costs one small request when nothing changed. Ledgers are reloaded
+// when their supplier's revision moves on without them.
 
-import type { LedgerRecord, RecordFields, Snapshot, Supplier } from '../../shared/types.ts'
+import type { LedgerPage, LedgerRecord, LedgerScope, MonthTotals, RecordFields, SuppliersResponse, SupplierSummary, WriteResult } from '../../shared/types.ts'
 import { computed, reactive } from 'vue'
-import { emptyRecordFields, isPending, RECORD_FIELD_KEYS } from '../../shared/types.ts'
+import { emptyRecordFields, RECORD_FIELD_KEYS } from '../../shared/types.ts'
 import { api, ApiError } from './api.ts'
 import { toast } from './toast.ts'
 
@@ -19,14 +26,18 @@ export const session = reactive({
   ready: false,
   /** The last refresh could not reach the server. */
   offline: false,
+  /** A refresh of the supplier list is on its way. */
+  syncing: false,
   /** A server problem that blocks the app, such as a missing secret. */
   error: '',
   lastSyncedAt: 0,
 })
 
 export const db = reactive({
-  suppliers: [] as Supplier[],
-  records: [] as LedgerRecord[],
+  suppliers: [] as SupplierSummary[],
+  months: [] as MonthTotals[],
+  /** The server revision this reflects; null before the first load. */
+  revision: null as number | null,
 })
 
 export const sync = reactive({
@@ -36,56 +47,16 @@ export const sync = reactive({
   error: '',
 })
 
-// Derived views
+// Local state
 
-const collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true })
-
-export const suppliersByName = computed(() => [...db.suppliers].sort((a, b) => collator.compare(a.name, b.name)))
-export const supplierById = computed(() => new Map(db.suppliers.map(s => [s.id, s])))
-const recordById = computed(() => new Map(db.records.map(r => [r.id, r])))
-
-export const recordsBySupplier = computed(() => {
-  const map = new Map<string, LedgerRecord[]>()
-  for (const record of db.records) {
-    let list = map.get(record.supplierId)
-    if (!list)
-      map.set(record.supplierId, list = [])
-    list.push(record)
-  }
-  return map
-})
-
-export interface PendingTotals { count: number, amount: number }
-
-export const pendingBySupplier = computed(() => {
-  const map = new Map<string, PendingTotals>()
-  for (const record of db.records) {
-    if (!isPending(record))
-      continue
-    const totals = map.get(record.supplierId) ?? { count: 0, amount: 0 }
-    totals.count++
-    totals.amount += record.invoiceAmount
-    map.set(record.supplierId, totals)
-  }
-  return map
-})
-
-export const pendingTotals = computed(() => {
-  let count = 0
-  let amount = 0
-  for (const totals of pendingBySupplier.value.values()) {
-    count += totals.count
-    amount += totals.amount
-  }
-  return { count, amount }
-})
-
-// Write queue
-
-interface Operation { run: () => Promise<unknown> }
+interface Operation {
+  run: () => Promise<unknown>
+  /** The supplier whose ledgers this changes. */
+  supplierId: string | null
+}
 
 const queue: Operation[] = []
-const patches = new Map<string, { fields: Partial<RecordFields>, timer: ReturnType<typeof setTimeout> }>()
+const patches = new Map<string, { supplierId: string, fields: Partial<RecordFields>, timer: ReturnType<typeof setTimeout> }>()
 const PATCH_DELAY = 600
 let pumping = false
 let refreshAfterPump = false
@@ -95,6 +66,242 @@ let idleWaiters: (() => void)[] = []
 let revision = 0
 /** Bumped on sign-out, so requests already on the wire cannot bring the old session back. */
 let epoch = 0
+/** Suppliers with writes not yet confirmed. */
+const busySuppliers = new Map<string, number>()
+
+const LEDGER_CACHE = 8
+const ledgers = new Map<string, Ledger>()
+/** Bumped to cancel a ledger's load in flight. */
+const loads = new WeakMap<Ledger, number>()
+
+// Derived views
+
+const collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true })
+
+export const suppliersByName = computed(() => [...db.suppliers].sort((a, b) => collator.compare(a.name, b.name)))
+export const supplierById = computed(() => new Map(db.suppliers.map(s => [s.id, s])))
+
+export const totals = computed(() => {
+  let records = 0
+  let pendingCount = 0
+  let pendingAmount = 0
+  let owed = 0
+  let oldestPending: string | null = null
+  for (const s of db.suppliers) {
+    records += s.recordCount
+    pendingCount += s.pendingCount
+    pendingAmount += s.pendingAmount
+    if (s.pendingCount > 0)
+      owed++
+    if (s.oldestPending && (!oldestPending || s.oldestPending < oldestPending))
+      oldestPending = s.oldestPending
+  }
+  return {
+    records,
+    pendingCount,
+    pendingAmount,
+    owed,
+    oldestPending,
+  }
+})
+
+// Ledgers: the records of one supplier in one scope, loaded page by page.
+// A few stay cached so switching back and forth is instant.
+
+export interface Ledger {
+  key: string
+  supplierId: string
+  scope: LedgerScope
+  records: LedgerRecord[]
+  /** Invoice years the supplier has records in, newest first. */
+  years: number[]
+  /** The supplier revision the records reflect; null while the first page is out. */
+  revision: number | null
+  loading: boolean
+  /** Every page is in. */
+  complete: boolean
+  error: string
+  /** The supplier changed elsewhere; a reload is due. */
+  stale: boolean
+}
+
+export function scopeKey(supplierId: string, scope: LedgerScope): string {
+  switch (scope.kind) {
+    case 'all':
+      return `${supplierId}|all`
+    case 'year':
+      return `${supplierId}|${scope.year}`
+    case 'range':
+      return `${supplierId}|${scope.field}|${scope.from ?? ''}|${scope.to ?? ''}`
+  }
+}
+
+function scopeQuery(scope: LedgerScope): string {
+  const params = new URLSearchParams()
+  if (scope.kind === 'all') {
+    params.set('year', 'all')
+  }
+  else if (scope.kind === 'year') {
+    params.set('year', String(scope.year))
+  }
+  else {
+    params.set('field', scope.field)
+    if (scope.from)
+      params.set('from', scope.from)
+    if (scope.to)
+      params.set('to', scope.to)
+  }
+  return params.toString()
+}
+
+function ledgersOf(supplierId: string): Ledger[] {
+  return [
+    ...ledgers.values(),
+  ].filter(l => l.supplierId === supplierId)
+}
+
+/** The ledger for a supplier and scope, loading it if it is not cached or out of date. */
+export function openLedger(supplierId: string, scope: LedgerScope): Ledger {
+  const key = scopeKey(supplierId, scope)
+  let ledger = ledgers.get(key)
+  if (ledger) {
+    // Most recently used goes last.
+    ledgers.delete(key)
+    ledgers.set(key, ledger)
+    const current = supplierById.value.get(supplierId)?.revision
+    if (ledger.stale || ledger.error || (current !== undefined && ledger.revision !== null && current !== ledger.revision && !ledger.loading))
+      void loadLedger(ledger)
+    return ledger
+  }
+  ledger = reactive({
+    key,
+    supplierId,
+    scope,
+    records: [],
+    years: [],
+    revision: null,
+    loading: false,
+    complete: false,
+    error: '',
+    stale: false,
+  }) as Ledger
+  ledgers.set(key, ledger)
+  while (ledgers.size > LEDGER_CACHE)
+    ledgers.delete(ledgers.keys().next().value!)
+  void loadLedger(ledger)
+  return ledger
+}
+
+/** Loads every page of a ledger, keeping local edits that have not reached the server. */
+async function loadLedger(ledger: Ledger): Promise<void> {
+  const generation = (loads.get(ledger) ?? 0) + 1
+  loads.set(ledger, generation)
+  const sessionEpoch = epoch
+  const cancelled = (): boolean => loads.get(ledger) !== generation || epoch !== sessionEpoch || ledgers.get(ledger.key) !== ledger
+  ledger.loading = true
+  ledger.error = ''
+  ledger.stale = false
+  try {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await whenSupplierIdle(ledger.supplierId)
+      if (cancelled())
+        return
+      const startedAt = revision
+      const incoming: LedgerRecord[] = []
+      let cursor: string | null = null
+      let first: LedgerPage | null = null
+      let consistent = true
+      let pages = 0
+      do {
+        const query: string = scopeQuery(ledger.scope) + (cursor
+          ? `&cursor=${encodeURIComponent(cursor)}`
+          : '')
+        const page: LedgerPage = await api<LedgerPage>('GET', `/suppliers/${ledger.supplierId}/records?${query}`)
+        if (cancelled())
+          return
+        first ??= page
+        if (page.revision !== first.revision)
+          consistent = false
+        incoming.push(...page.records)
+        cursor = page.next
+        pages++
+        // A new ledger shows what has come so far, on pages 1, 2, 4, 8…, unless
+        // it was edited meanwhile; a reload swaps in only once complete.
+        if (!ledger.complete && (pages & (pages - 1)) === 0 && revision === startedAt && !busySuppliers.has(ledger.supplierId))
+          ledger.records = merge(ledger.records, incoming)
+      } while (cursor)
+      if (!consistent || revision !== startedAt || busySuppliers.has(ledger.supplierId))
+        continue
+      ledger.records = merge(ledger.records, incoming)
+      ledger.years = first!.years ?? []
+      ledger.revision = first!.revision
+      ledger.complete = true
+      return
+    }
+    ledger.stale = true
+  }
+  catch (error) {
+    if (cancelled())
+      return
+    if (error instanceof ApiError && error.status === 401)
+      session.auth = 'signed-out'
+    if (error instanceof ApiError && error.status === 404) {
+      ledgers.delete(ledger.key)
+      ledger.error = 'This supplier no longer exists.'
+    }
+    else {
+      ledger.error = error instanceof Error
+        ? error.message
+        : String(error)
+    }
+  }
+  finally {
+    if (loads.get(ledger) === generation)
+      ledger.loading = false
+  }
+}
+
+/** Reuses existing objects so unchanged rows do not re-render. */
+function merge<T extends { id: string }>(current: T[], incoming: T[]): T[] {
+  const byId = new Map(current.map(item => [item.id, item]))
+  return incoming.map((item) => {
+    const existing = byId.get(item.id)
+    if (!existing)
+      return item
+    for (const key of Object.keys(item) as (keyof T)[]) {
+      if (existing[key] !== item[key])
+        existing[key] = item[key]
+    }
+    return existing
+  })
+}
+
+/** Copies of a record in the cached ledgers; edits go to all of them. */
+function copiesOf(id: string): LedgerRecord[] {
+  const copies: LedgerRecord[] = []
+  for (const ledger of ledgers.values()) {
+    const record = ledger.records.find(r => r.id === id)
+    if (record)
+      copies.push(record)
+  }
+  return copies
+}
+
+export function findRecord(id: string): LedgerRecord | undefined {
+  return copiesOf(id)[0]
+}
+
+// Write queue
+
+function markBusy(supplierId: string | null, change: 1 | -1): void {
+  if (!supplierId)
+    return
+  const count = (busySuppliers.get(supplierId) ?? 0) + change
+  if (count > 0)
+    busySuppliers.set(supplierId, count)
+  else
+    busySuppliers.delete(supplierId)
+}
 
 function updateCounts(): void {
   sync.pending = queue.length + patches.size
@@ -115,16 +322,25 @@ function whenIdle(): Promise<void> {
   return new Promise(resolve => idleWaiters.push(resolve))
 }
 
-function enqueue(run: () => Promise<unknown>): void {
-  queue.push({ run })
+async function whenSupplierIdle(supplierId: string): Promise<void> {
+  while (busySuppliers.has(supplierId))
+    await whenIdle()
+}
+
+function enqueue(supplierId: string | null, run: () => Promise<unknown>): void {
+  queue.push({ run, supplierId })
+  markBusy(supplierId, 1)
   revision++
   updateCounts()
   void pump()
 }
 
 /** Small writes use keepalive so they finish even if the tab is closed. */
-function write(method: string, path: string, body?: unknown): Promise<unknown> {
-  return api(method, path, body, { keepalive: true })
+async function write(method: string, path: string, body?: unknown): Promise<void> {
+  const generation = epoch
+  const result = await api<WriteResult>(method, path, body, { keepalive: true })
+  if (generation === epoch)
+    applyWrite(result)
 }
 
 function retryDelay(ms: number): Promise<void> {
@@ -151,8 +367,10 @@ async function pump(): Promise<void> {
       const entry = queue[0]!
       try {
         await entry.run()
-        if (queue[0] === entry)
+        if (queue[0] === entry) {
           queue.shift()
+          markBusy(entry.supplierId, -1)
+        }
         delay = 1000
         sync.error = ''
       }
@@ -173,9 +391,15 @@ async function pump(): Promise<void> {
           continue
         }
         // The server refused the change. Drop it and reload what the server has.
-        if (queue[0] === entry)
+        if (queue[0] === entry) {
           queue.shift()
+          markBusy(entry.supplierId, -1)
+        }
         refreshAfterPump = true
+        if (entry.supplierId) {
+          for (const ledger of ledgersOf(entry.supplierId))
+            ledger.stale = true
+        }
         toast(`A change was not saved: ${failure.message}`, { tone: 'error' })
       }
       updateCounts()
@@ -191,41 +415,88 @@ async function pump(): Promise<void> {
   }
 }
 
+/** Takes in what a write changed on the server. */
+function applyWrite(result: WriteResult): void {
+  if (db.revision !== null && result.revision.before === db.revision)
+    db.revision = result.revision.after
+  else
+    refreshAfterPump = true
+
+  const supplier = result.supplier
+  if (supplier) {
+    const index = db.suppliers.findIndex(s => s.id === supplier.id)
+    if (index === -1)
+      db.suppliers.push(supplier)
+    else
+      Object.assign(db.suppliers[index]!, supplier)
+    for (const ledger of ledgersOf(supplier.id)) {
+      if (ledger.revision !== null && ledger.revision === result.supplierRevision)
+        ledger.revision = supplier.revision
+      else if (!ledger.loading)
+        ledger.stale = true
+    }
+  }
+
+  const { keys, rows } = result.months
+  if (keys === null) {
+    db.months = rows
+  }
+  else if (keys.length) {
+    const byMonth = new Map(db.months.map(m => [m.month, m]))
+    for (const key of keys)
+      byMonth.delete(key)
+    for (const row of rows)
+      byMonth.set(row.month, row)
+    db.months = [
+      ...byMonth.values(),
+    ].sort((a, b) => a.month.localeCompare(b.month))
+  }
+  writeCache()
+}
+
 function flushPatch(id: string): void {
   const entry = patches.get(id)
   if (!entry)
     return
   clearTimeout(entry.timer)
   patches.delete(id)
+  markBusy(entry.supplierId, -1)
   const fields = entry.fields
-  enqueue(() => write('PATCH', `/records/${id}`, fields))
+  enqueue(entry.supplierId, () => write('PATCH', `/records/${id}`, fields))
 }
 
 /** Sends batched edits now instead of after the typing pause. */
 export function flushPending(): void {
-  for (const id of [
-    ...patches.keys(),
-  ])
+  for (const id of Array.from(patches.keys()))
     flushPatch(id)
 }
 
 // Suppliers
 
-export function findSupplierByName(name: string, exceptId?: string): Supplier | undefined {
+export function findSupplierByName(name: string, exceptId?: string): SupplierSummary | undefined {
   const wanted = name.trim().toLowerCase()
   return db.suppliers.find(s => s.id !== exceptId && s.name.toLowerCase() === wanted)
 }
 
-export function createSupplier(name: string): Supplier {
+export function createSupplier(name: string): SupplierSummary {
   const now = Date.now()
-  const supplier: Supplier = {
+  const supplier: SupplierSummary = {
     id: crypto.randomUUID(),
     name: name.trim(),
     createdAt: now,
     updatedAt: now,
+    revision: 0,
+    recordCount: 0,
+    pendingCount: 0,
+    pendingAmount: 0,
+    oldestPending: null,
+    invoiced: 0,
+    invoiceCount: 0,
+    paid: 0,
+    chequeCount: 0,
   }
   db.suppliers.push(supplier)
-  enqueue(() => write('POST', '/suppliers', { id: supplier.id, name: supplier.name }))
+  enqueue(supplier.id, () => write('POST', '/suppliers', { id: supplier.id, name: supplier.name }))
   return supplier
 }
 
@@ -236,15 +507,18 @@ export function renameSupplier(id: string, name: string): void {
     return
   supplier.name = trimmed
   supplier.updatedAt = Date.now()
-  enqueue(() => write('PATCH', `/suppliers/${id}`, { name: trimmed }))
+  enqueue(id, () => write('PATCH', `/suppliers/${id}`, { name: trimmed }))
 }
 
 export function deleteSupplier(id: string): void {
-  for (const record of recordsBySupplier.value.get(id) ?? [])
-    cancelPatch(record.id)
-  db.records = db.records.filter(r => r.supplierId !== id)
+  for (const [recordId, patch] of patches) {
+    if (patch.supplierId === id)
+      cancelPatch(recordId)
+  }
+  for (const ledger of ledgersOf(id))
+    ledgers.delete(ledger.key)
   db.suppliers = db.suppliers.filter(s => s.id !== id)
-  enqueue(() => write('DELETE', `/suppliers/${id}`))
+  enqueue(null, () => write('DELETE', `/suppliers/${id}`))
 }
 
 // Records
@@ -252,6 +526,14 @@ export function deleteSupplier(id: string): void {
 function recordBody(record: LedgerRecord): Omit<LedgerRecord, 'createdAt' | 'updatedAt'> {
   const { createdAt: _createdAt, updatedAt: _updatedAt, ...body } = record
   return { ...body }
+}
+
+/** Adds a record to every cached ledger of its supplier; each view filters by its own scope. */
+function insertLocally(record: LedgerRecord): void {
+  for (const ledger of ledgersOf(record.supplierId)) {
+    if (!ledger.records.some(r => r.id === record.id))
+      ledger.records.push({ ...record })
+  }
 }
 
 export function addRecord(supplierId: string, fields: Partial<RecordFields> = {}): LedgerRecord {
@@ -264,10 +546,10 @@ export function addRecord(supplierId: string, fields: Partial<RecordFields> = {}
     createdAt: now,
     updatedAt: now,
   }
-  db.records.push(record)
+  insertLocally(record)
   const body = recordBody(record)
-  enqueue(() => write('POST', '/records', body))
-  return recordById.value.get(record.id) ?? record
+  enqueue(supplierId, () => write('POST', '/records', body))
+  return record
 }
 
 function setField<K extends keyof RecordFields>(record: RecordFields, key: K, value: RecordFields[K]): void {
@@ -275,24 +557,30 @@ function setField<K extends keyof RecordFields>(record: RecordFields, key: K, va
 }
 
 export function updateRecord(id: string, changes: Partial<RecordFields>): void {
-  const record = recordById.value.get(id)
+  const copies = copiesOf(id)
+  const record = copies[0]
   if (!record)
     return
   const changed: Partial<RecordFields> = {}
   for (const key of RECORD_FIELD_KEYS) {
-    if (key in changes && changes[key] !== record[key]) {
+    if (key in changes && changes[key] !== record[key])
       setField(changed as RecordFields, key, changes[key]!)
-      setField(record, key, changes[key]!)
-    }
   }
   if (Object.keys(changed).length === 0)
     return
-  record.updatedAt = Date.now()
+  const now = Date.now()
+  for (const copy of copies) {
+    Object.assign(copy, changed)
+    copy.updatedAt = now
+  }
   revision++
   const entry = patches.get(id)
   if (entry)
     clearTimeout(entry.timer)
+  else
+    markBusy(record.supplierId, 1)
   patches.set(id, {
+    supplierId: record.supplierId,
     fields: {
       ...entry?.fields,
       ...changed,
@@ -307,38 +595,45 @@ function cancelPatch(id: string): void {
   if (entry) {
     clearTimeout(entry.timer)
     patches.delete(id)
+    markBusy(entry.supplierId, -1)
   }
 }
 
 /** Removes a record and returns a copy, so the deletion can be undone. */
 export function deleteRecord(id: string): LedgerRecord | undefined {
-  const record = recordById.value.get(id)
+  const record = findRecord(id)
   if (!record)
     return undefined
   const copy = { ...record }
   cancelPatch(id)
-  db.records = db.records.filter(r => r.id !== id)
-  enqueue(() => write('DELETE', `/records/${id}`))
+  for (const ledger of ledgersOf(record.supplierId))
+    ledger.records = ledger.records.filter(r => r.id !== id)
+  enqueue(record.supplierId, () => write('DELETE', `/records/${id}`))
   return copy
 }
 
 export function restoreRecord(record: LedgerRecord): void {
-  if (recordById.value.has(record.id) || !supplierById.value.has(record.supplierId))
+  if (findRecord(record.id) || !supplierById.value.has(record.supplierId))
     return
-  db.records.push({ ...record })
+  insertLocally(record)
   const body = recordBody(record)
-  enqueue(() => write('POST', '/records', body))
+  enqueue(record.supplierId, () => write('POST', '/records', body))
 }
 
 // Loading and refreshing
 
-const CACHE_KEY = 'supplier-records:snapshot'
+const CACHE_KEY = 'supplier-records:summary'
+/** Written by versions that kept every record in the browser. */
+const OLD_CACHE_KEY = 'supplier-records:snapshot'
 
-function readCache(): Snapshot | null {
+interface Cache { revision: number, suppliers: SupplierSummary[], months: MonthTotals[] }
+
+function readCache(): Cache | null {
   try {
+    localStorage.removeItem(OLD_CACHE_KEY)
     const raw = localStorage.getItem(CACHE_KEY)
     return raw
-      ? JSON.parse(raw) as Snapshot
+      ? JSON.parse(raw) as Cache
       : null
   }
   catch {
@@ -346,43 +641,53 @@ function readCache(): Snapshot | null {
   }
 }
 
-function writeCache(snapshot: Snapshot): void {
-  try {
-    localStorage.setItem(CACHE_KEY, JSON.stringify(snapshot))
-  }
-  catch {
-    // Storage full or disabled: the cache only speeds up the first paint.
-  }
-}
+let cacheTimer: ReturnType<typeof setTimeout> | null = null
 
-/** Reuses existing objects so unchanged rows do not re-render. */
-function merge<T extends { id: string }>(current: T[], incoming: T[]): T[] {
-  const byId = new Map(current.map(item => [item.id, item]))
-  return incoming.map((item) => {
-    const existing = byId.get(item.id)
-    if (!existing)
-      return item
-    for (const key of Object.keys(item) as (keyof T)[]) {
-      if (existing[key] !== item[key])
-        existing[key] = item[key]
+/** Saves the list a moment later, so a burst of writes saves it once. */
+function writeCache(): void {
+  if (cacheTimer)
+    return
+  cacheTimer = setTimeout(() => {
+    cacheTimer = null
+    if (db.revision === null || session.auth === 'signed-out')
+      return
+    try {
+      localStorage.setItem(CACHE_KEY, JSON.stringify({ revision: db.revision, suppliers: db.suppliers, months: db.months } satisfies Cache))
     }
-    return existing
-  })
+    catch {
+      // Storage full or disabled: the cache only speeds up the first paint.
+    }
+  }, 1000)
 }
 
-function applySnapshot(snapshot: Snapshot): void {
-  db.suppliers = merge(db.suppliers, snapshot.suppliers)
-  db.records = merge(db.records, snapshot.records)
+function applySuppliers(response: Extract<SuppliersResponse, { suppliers: unknown }>): void {
+  db.suppliers = merge(db.suppliers, response.suppliers)
+  db.months = response.months
+  db.revision = response.revision
+  const byId = supplierById.value
+  for (const ledger of [
+    ...ledgers.values(),
+  ]) {
+    const supplier = byId.get(ledger.supplierId)
+    if (!supplier)
+      ledgers.delete(ledger.key)
+    else if (ledger.revision !== null && ledger.revision !== supplier.revision && !ledger.loading)
+      ledger.stale = true
+  }
+  writeCache()
 }
 
 let refreshing: Promise<void> | null = null
 
-/** Pulls the server's data, after any local changes have been saved. */
+/** Pulls the server's supplier list, after any local changes have been saved. */
 export function refresh(): Promise<void> {
   if (!refreshing) {
+    session.syncing = true
     const current: Promise<void> = pull().finally(() => {
-      if (refreshing === current)
+      if (refreshing === current) {
         refreshing = null
+        session.syncing = false
+      }
     })
     refreshing = current
   }
@@ -400,7 +705,10 @@ async function pull(): Promise<void> {
       return
     const startedAt = revision
     try {
-      const snapshot = await api<Snapshot>('GET', '/data')
+      const known = db.revision === null
+        ? ''
+        : `?rev=${db.revision}`
+      const response = await api<SuppliersResponse>('GET', `/suppliers${known}`)
       if (generation !== epoch)
         return
       session.auth = 'signed-in'
@@ -412,8 +720,8 @@ async function pull(): Promise<void> {
         await whenIdle()
         continue
       }
-      applySnapshot(snapshot)
-      writeCache(snapshot)
+      if (!response.unchanged)
+        applySuppliers(response)
       session.ready = true
       session.lastSyncedAt = Date.now()
       return
@@ -444,8 +752,10 @@ export async function start(): Promise<void> {
     listen()
   }
   const cached = readCache()
-  if (cached) {
-    applySnapshot(cached)
+  if (cached && db.revision === null) {
+    db.suppliers = cached.suppliers
+    db.months = cached.months
+    db.revision = cached.revision
     session.ready = true
   }
   await refresh()
@@ -489,34 +799,48 @@ export async function signIn(token: string): Promise<void> {
   await refresh()
 }
 
-export async function signOut(): Promise<void> {
-  // Forget local state first so the screen changes at once and nothing in flight can restore it.
+const clearHooks: (() => void)[] = []
+
+/** Registers a cache to empty on sign-out. */
+export function onClear(hook: () => void): void {
+  clearHooks.push(hook)
+}
+
+/** Forgets everything held locally. */
+function clearLocal(): void {
+  clearHooks.forEach(hook => hook())
   epoch++
   refreshing = null
+  session.syncing = false
   for (const id of Array.from(patches.keys()))
     cancelPatch(id)
   queue.length = 0
+  busySuppliers.clear()
+  ledgers.clear()
   localStorage.removeItem(CACHE_KEY)
   db.suppliers = []
-  db.records = []
+  db.months = []
+  db.revision = null
+}
+
+export async function signOut(): Promise<void> {
+  // Forget local state first so the screen changes at once and nothing in flight can restore it.
+  clearLocal()
   session.auth = 'signed-out'
   session.ready = false
   updateCounts()
   await api('DELETE', '/session').catch(() => {})
 }
 
-/** Replaces everything on the server with `snapshot`, then reloads. */
-export async function importSnapshot(snapshot: Snapshot): Promise<void> {
+/** Waits until every local change has reached the server. */
+export async function settle(): Promise<void> {
   flushPending()
   await whenIdle()
-  await api('POST', '/import', snapshot)
-  revision++
-  await refresh()
 }
 
-/** The server's current data, for backups. */
-export async function fetchSnapshot(): Promise<Snapshot> {
-  flushPending()
-  await whenIdle()
-  return api<Snapshot>('GET', '/data')
+/** After everything on the server was replaced: drops what is held locally and loads afresh. */
+export async function reloadAll(): Promise<void> {
+  ledgers.clear()
+  db.revision = null
+  await refresh()
 }

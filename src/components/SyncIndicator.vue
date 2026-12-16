@@ -2,8 +2,12 @@
 import { computed } from 'vue'
 import IconCloud from '~icons/lucide/cloud'
 import IconCloudOff from '~icons/lucide/cloud-off'
-import IconLoader from '~icons/lucide/loader-circle'
+import { useDelayedFlag } from '~/lib/delayed.ts'
 import { session, sync } from '~/lib/store.ts'
+import AppSpinner from './AppSpinner.vue'
+
+// A check for changes made elsewhere usually takes a moment; it shows only when it takes longer.
+const syncing = useDelayedFlag(() => session.syncing, { delay: 400 })
 
 const view = computed(() => {
   if (sync.state === 'retrying') {
@@ -16,11 +20,12 @@ const view = computed(() => {
   }
   if (sync.pending > 0) {
     return {
-      icon: IconLoader,
+      icon: AppSpinner,
       text: 'Saving…',
       tone: '',
-      spin: true,
-      title: '',
+      title: `${sync.pending} ${sync.pending === 1
+        ? 'change'
+        : 'changes'} on the way to the server`,
     }
   }
   if (session.offline) {
@@ -29,6 +34,14 @@ const view = computed(() => {
       text: 'Offline',
       tone: 'text-amber-600 dark:text-amber-400',
       title: 'Showing the last data loaded on this device.',
+    }
+  }
+  if (syncing.value) {
+    return {
+      icon: AppSpinner,
+      text: 'Syncing…',
+      tone: '',
+      title: 'Checking for changes made on other devices',
     }
   }
   const time = session.lastSyncedAt
@@ -47,7 +60,7 @@ const view = computed(() => {
 
 <template>
   <span class="inline-flex items-center gap-1.5" :class="view.tone" :title="view.title" role="status">
-    <component :is="view.icon" class="size-3.5" :class="{ 'animate-spin': view.spin }" />
+    <component :is="view.icon" class="size-3.5" />
     {{ view.text }}
   </span>
 </template>

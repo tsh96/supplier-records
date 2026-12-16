@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import type { LedgerRecord, RecordFields } from '../../shared/types.ts'
+import type { LedgerRecord, LedgerScope, RecordFields } from '../../shared/types.ts'
+import type { Ledger } from '~/lib/store.ts'
 import { useLocalStorage, useMediaQuery } from '@vueuse/core'
-import { computed, nextTick, reactive, ref, watch } from 'vue'
+import { computed, nextTick, reactive, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import IconChevronLeft from '~icons/lucide/chevron-left'
 import IconChevronRight from '~icons/lucide/chevron-right'
@@ -12,6 +13,7 @@ import IconReceipt from '~icons/lucide/receipt'
 import IconSearch from '~icons/lucide/search'
 import IconTrash from '~icons/lucide/trash'
 import IconX from '~icons/lucide/x'
+import AppSpinner from '~/components/AppSpinner.vue'
 import DateInput from '~/components/DateInput.vue'
 import EmptyState from '~/components/EmptyState.vue'
 import LedgerList from '~/components/LedgerList.vue'
@@ -19,11 +21,13 @@ import LedgerTable from '~/components/LedgerTable.vue'
 import PageHeader from '~/components/PageHeader.vue'
 import RecordDialog from '~/components/RecordDialog.vue'
 import SegmentedControl from '~/components/SegmentedControl.vue'
+import SkeletonRows from '~/components/SkeletonRows.vue'
 import StatTile from '~/components/StatTile.vue'
 import SupplierDialog from '~/components/SupplierDialog.vue'
 import { confirm } from '~/lib/confirm.ts'
 import { formatCents, plural } from '~/lib/format.ts'
-import { addRecord, deleteRecord, deleteSupplier, recordsBySupplier, restoreRecord, supplierById, updateRecord } from '~/lib/store.ts'
+import { useProgressive } from '~/lib/progressive.ts'
+import { addRecord, deleteRecord, deleteSupplier, openLedger, restoreRecord, scopeKey, supplierById, updateRecord } from '~/lib/store.ts'
 import { toast } from '~/lib/toast.ts'
 import { yearOf } from '../../shared/dates.ts'
 import { isPaid, isPending } from '../../shared/types.ts'
@@ -34,7 +38,6 @@ const router = useRouter()
 const wide = useMediaQuery('(min-width: 1280px)')
 
 const supplier = computed(() => supplierById.value.get(props.id))
-const allRecords = computed(() => recordsBySupplier.value.get(props.id) ?? [])
 
 // Filters
 
@@ -52,8 +55,58 @@ watch(() => route.query.year, (value) => {
     year.value = value
 }, { immediate: true })
 
+// Records load for the scope on screen: one year, all years, or a date range.
+
+const scope = computed<LedgerScope>(() => {
+  if (rangeActive.value) {
+    return {
+      kind: 'range',
+      field: range.field,
+      from: range.from,
+      to: range.to,
+    }
+  }
+  return year.value === 'all'
+    ? { kind: 'all' }
+    : {
+        kind: 'year',
+        year: Number(year.value),
+      }
+})
+
+const ledger = shallowRef<Ledger | null>(null)
+watch([
+  () => props.id,
+  () => scopeKey(props.id, scope.value),
+], () => {
+  ledger.value = openLedger(props.id, scope.value)
+}, { immediate: true })
+// Changed on another device, or a save failed: load it again.
+watch(() => ledger.value?.stale, (stale) => {
+  if (stale)
+    ledger.value = openLedger(props.id, scope.value)
+})
+
+const allRecords = computed(() => ledger.value?.records ?? [])
+const loading = computed(() => !!ledger.value?.loading && !ledger.value.complete)
+/** Nothing has arrived yet for a supplier that has records. */
+const firstLoad = computed(() => loading.value && allRecords.value.length === 0 && (supplier.value?.recordCount ?? 0) > 0)
+/** Changed elsewhere: the records on screen are being read again. */
+const reloading = computed(() => !!ledger.value?.loading && !!ledger.value.complete)
+
+/** The years last loaded for this supplier, kept while another scope loads. */
+const knownYears = ref<{ id: string, years: number[] }>({ id: '', years: [] })
+watch(() => ledger.value?.years, (list) => {
+  if (list?.length && ledger.value)
+    knownYears.value = { id: ledger.value.supplierId, years: list }
+}, { immediate: true })
+
 const years = computed(() => {
   const found = new Set<number>([currentYear])
+  if (knownYears.value.id === props.id)
+    knownYears.value.years.forEach(y => found.add(y))
+  if (year.value !== 'all')
+    found.add(Number(year.value))
   for (const record of allRecords.value) {
     if (record.invoiceDate)
       found.add(yearOf(record.invoiceDate))
@@ -134,8 +187,20 @@ const rows = computed(() => filtered.value
       : 0))
   .map(entry => entry.record))
 
+// Long ledgers render in steps, newest records first: the table shows the
+// last rows and reveals earlier ones on request; the list grows as it scrolls.
+
+const filterKey = computed(() => `${scopeKey(props.id, scope.value)}|${status.value}|${query.value}`)
+const tableWindow = useProgressive({ step: 300, reset: filterKey })
+const listWindow = useProgressive({ step: 100, reset: filterKey })
+const listSentinel = listWindow.sentinel
+
+const tableRows = computed(() => rows.value.slice(Math.max(0, rows.value.length - tableWindow.limit.value)))
+const hiddenEarlier = computed(() => rows.value.length - tableRows.value.length)
+
 /** Newest first on small screens, where the latest records matter most. */
-const listRows = computed(() => [...rows.value].reverse())
+const listRows = computed(() => rows.value.slice(-listWindow.limit.value).reverse())
+const listHasMore = computed(() => listRows.value.length < rows.value.length)
 
 function onFocusRow(id: string): void {
   pinned.add(id)
@@ -239,7 +304,7 @@ async function removeSupplier(): Promise<void> {
   const target = supplier.value
   if (!target)
     return
-  const count = allRecords.value.length
+  const count = target.recordCount
   const ok = await confirm({
     title: `Delete ${target.name}?`,
     message: count
@@ -264,7 +329,7 @@ const statusOptions = [
 
 <template>
   <div v-if="supplier" class="mx-auto max-w-[1600px] px-4 py-5 sm:px-6 lg:px-8 lg:py-7">
-    <PageHeader :title="supplier.name" :subtitle="`${plural(allRecords.length, 'record')} in total`">
+    <PageHeader :title="supplier.name" :subtitle="`${plural(supplier.recordCount, 'record')} in total`">
       <template #actions>
         <button type="button" class="btn btn-ghost btn-icon" title="Rename supplier" aria-label="Rename supplier" @click="renameOpen = true">
           <IconPencil class="size-4" />
@@ -342,18 +407,40 @@ const statusOptions = [
 
     <!-- Summary -->
     <div class="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
-      <StatTile label="Invoiced" :value="formatCents(totals.invoiced)" :hint="scopeLabel" />
-      <StatTile label="Paid" :value="formatCents(totals.paid)" :hint="scopeLabel" />
-      <StatTile label="Unpaid invoices" :value="formatCents(totals.unpaidAmount)" :hint="plural(totals.unpaidCount, 'invoice')" />
-      <StatTile label="Shown" :value="String(rows.length)" :hint="`of ${plural(allRecords.length, 'record')}`" />
+      <StatTile label="Invoiced" :value="formatCents(totals.invoiced)" :hint="scopeLabel" :loading="firstLoad" :updating="loading || reloading" />
+      <StatTile label="Paid" :value="formatCents(totals.paid)" :hint="scopeLabel" :loading="firstLoad" :updating="loading || reloading" />
+      <StatTile label="Unpaid invoices" :value="formatCents(totals.unpaidAmount)" :hint="plural(totals.unpaidCount, 'invoice')" :loading="firstLoad" :updating="loading || reloading" />
+      <StatTile label="Shown" :value="String(rows.length)" :hint="`of ${plural(supplier.recordCount, 'record')}`" :loading="firstLoad" :updating="loading || reloading" />
     </div>
 
     <!-- Records -->
     <div class="mt-4">
+      <p v-if="ledger?.error" class="card mb-3 flex items-center justify-between gap-3 px-4 py-3 text-sm text-red-700 dark:text-red-400" role="alert">
+        <span>Could not load records: {{ ledger.error }}</span>
+        <button type="button" class="btn btn-sm btn-secondary" @click="ledger = openLedger(props.id, scope)">
+          Try again
+        </button>
+      </p>
+      <p v-if="(loading && !firstLoad) || reloading" class="mb-3 flex animate-appear items-center gap-2 text-sm text-zinc-500 dark:text-zinc-400" role="status">
+        <AppSpinner class="size-4" />
+        <template v-if="reloading">
+          Updating…
+        </template>
+        <template v-else-if="allRecords.length">
+          Loaded {{ allRecords.length.toLocaleString() }} records…
+        </template>
+        <template v-else>
+          Loading records…
+        </template>
+      </p>
       <template v-if="wide">
+        <button v-if="hiddenEarlier > 0" type="button" class="btn btn-secondary mb-2 w-full" @click="tableWindow.more()">
+          Show earlier records ({{ hiddenEarlier.toLocaleString() }} more)
+        </button>
         <LedgerTable
-          :rows="rows"
+          :rows="tableRows"
           :totals="totals"
+          :loading="firstLoad"
           @update="onUpdate"
           @delete="removeRecord"
           @add="addRow"
@@ -362,9 +449,17 @@ const statusOptions = [
         />
       </template>
       <template v-else>
-        <LedgerList v-if="listRows.length" :rows="listRows" @open="openRecord" />
-        <div v-else class="card">
-          <EmptyState :title="allRecords.length ? 'No records match these filters' : 'No records yet'" description="Add the first invoice for this supplier.">
+        <template v-if="listRows.length">
+          <LedgerList :rows="listRows" @open="openRecord" />
+          <div v-if="listHasMore" :ref="listSentinel" class="py-4 text-center text-xs text-zinc-500">
+            Loading more…
+          </div>
+        </template>
+        <div v-else-if="firstLoad" class="card overflow-clip">
+          <SkeletonRows :rows="6" label="Loading records…" />
+        </div>
+        <div v-else-if="!loading" class="card">
+          <EmptyState :title="supplier.recordCount ? 'No records match these filters' : 'No records yet'" description="Add the first invoice for this supplier.">
             <template #icon>
               <IconReceipt class="size-5" />
             </template>

@@ -1,4 +1,5 @@
 import { createRouter, createWebHistory } from 'vue-router'
+import { toast } from './lib/toast.ts'
 import HomeView from './views/HomeView.vue'
 
 export const router = createRouter({
@@ -31,4 +32,9 @@ export const router = createRouter({
     { path: '/:path(.*)*', redirect: '/' },
   ],
   scrollBehavior: () => ({ top: 0 }),
+})
+
+// A page's code failed to download, offline or after a new version went live.
+router.onError(() => {
+  toast('Could not open this page. Check the connection and try again.', { tone: 'error' })
 })
