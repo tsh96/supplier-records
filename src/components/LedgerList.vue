@@ -2,7 +2,7 @@
 import type { LedgerRecord } from '../../shared/types.ts'
 import IconChevron from '~icons/lucide/chevron-right'
 import { formatCents, formatDate } from '~/lib/format.ts'
-import { isPaid } from '../../shared/types.ts'
+import { isPaid, isPending } from '../../shared/types.ts'
 import StatusBadge from './StatusBadge.vue'
 
 defineProps<{ rows: LedgerRecord[] }>()
@@ -26,7 +26,7 @@ defineEmits<{ open: [id: string] }>()
           </div>
           <div class="mt-1 flex items-center justify-between gap-3 text-xs text-zinc-500 dark:text-zinc-400">
             <span class="tabular">{{ formatDate(record.invoiceDate) || 'No date' }}</span>
-            <StatusBadge :paid="isPaid(record)" />
+            <StatusBadge v-if="isPaid(record) || isPending(record)" :paid="isPaid(record)" />
           </div>
           <div v-if="isPaid(record)" class="mt-1 truncate text-xs text-zinc-500 tabular dark:text-zinc-400">
             Cheque {{ record.chequeNo || '—' }} · {{ formatDate(record.chequeDate) }} · {{ formatCents(record.chequeAmount) }}

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { BackupSummary, ParsedBackup } from '../../shared/backup.ts'
+import type { Book } from '../../shared/books.ts'
 import { computed, ref, useTemplateRef } from 'vue'
 import IconWarning from '~icons/lucide/circle-exclamation-point'
 import IconDownload from '~icons/lucide/download'
@@ -8,13 +9,16 @@ import IconLogOut from '~icons/lucide/log-out'
 import AppSpinner from '~/components/AppSpinner.vue'
 import PageHeader from '~/components/PageHeader.vue'
 import ProgressBar from '~/components/ProgressBar.vue'
+import SegmentedControl from '~/components/SegmentedControl.vue'
 import { ApiError } from '~/lib/api.ts'
+import { capitalize } from '~/lib/books.ts'
 import { confirm } from '~/lib/confirm.ts'
 import { formatCents, formatDate, plural } from '~/lib/format.ts'
-import { db, signOut, sync, totals } from '~/lib/store.ts'
+import { signOut, sync, totals } from '~/lib/store.ts'
 import { toast } from '~/lib/toast.ts'
 import { importBackup, downloadBackup as readBackup } from '~/lib/transfer.ts'
-import { checkSnapshot, parseBackup, summarize } from '../../shared/backup.ts'
+import { checkSnapshot, inBook, parseBackup, summarize } from '../../shared/backup.ts'
+import { BOOK_INFO, BOOKS } from '../../shared/books.ts'
 
 const version = __APP_VERSION__
 const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone
@@ -49,7 +53,7 @@ async function downloadBackup(): Promise<void> {
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
     link.href = url
-    link.download = `supplier-records ${stamp(new Date())}.json`
+    link.download = `account-records ${stamp(new Date())}.json`
     link.click()
     setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
@@ -77,9 +81,24 @@ const finishing = computed(() => importing.value && imported.value.total > 0 && 
 /** A large file takes a moment to read and check. */
 const reading = ref(false)
 
-const kindLabel = computed(() => parsed.value?.kind === 'legacy'
-  ? 'Old app backup (v1)'
-  : 'Supplier Records backup (v2)')
+const KIND_LABELS = {
+  'v3': 'Account Records backup, every book',
+  'v2': 'Supplier Records backup (v2)',
+  'legacy-suppliers': 'Old supplier app backup (v1)',
+  'legacy-customers': 'Old customer app backup (v1)',
+} as const
+const kindLabel = computed(() => parsed.value
+  ? KIND_LABELS[parsed.value.kind]
+  : '')
+
+/** The book a single-book file goes into; the file suggests one. */
+const target = ref<Book>('supplier')
+const targetInfo = computed(() => BOOK_INFO[target.value])
+const bookOptions = BOOKS.map(book => ({ value: book, label: BOOK_INFO[book].title }))
+
+function describe(book: Book, accounts: number, records: number): string {
+  return `${plural(accounts, BOOK_INFO[book].one, BOOK_INFO[book].many)} and ${plural(records, 'record')}`
+}
 
 async function onFile(event: Event): Promise<void> {
   const file = (event.target as HTMLInputElement).files?.[0]
@@ -100,6 +119,8 @@ async function onFile(event: Event): Promise<void> {
       throw new Error(`This file cannot be imported: ${problem}`)
     parsed.value = result
     summary.value = summarize(result.snapshot)
+    if (result.book)
+      target.value = result.book
   }
   catch (error) {
     parseError.value = error instanceof SyntaxError
@@ -121,22 +142,45 @@ function resetImport(): void {
 }
 
 async function runImport(): Promise<void> {
-  if (!parsed.value || !summary.value)
+  const file = parsed.value
+  const counts = summary.value
+  if (!file || !counts)
     return
-  const current = `${plural(db.suppliers.length, 'supplier')} and ${plural(totals.value.records, 'record')}`
-  const ok = await confirm({
-    title: 'Replace all data?',
-    message: `Everything stored now (${current}) is replaced by the ${plural(summary.value.suppliers, 'supplier')} and ${plural(summary.value.records, 'record')} in this file, on every device.`,
-    confirmLabel: 'Replace all data',
-    danger: true,
-  })
+  const book = file.book
+    ? target.value
+    : null
+  let ok: boolean
+  if (book) {
+    const now = totals.value[book]
+    const others = BOOKS.filter(b => b !== book).map(b => BOOK_INFO[b].title).join(' and ')
+    ok = await confirm({
+      title: `Replace ${BOOK_INFO[book].title}?`,
+      message: `The ${describe(book, now.accounts, now.records)} in ${BOOK_INFO[book].title} now are replaced by the ${describe(book, counts.accounts, counts.records)} in this file, on every device. ${others} stay as they are.`,
+      confirmLabel: `Replace ${BOOK_INFO[book].title}`,
+      danger: true,
+    })
+  }
+  else {
+    const now = BOOKS.map(b => `${totals.value[b].accounts.toLocaleString('en-US')} ${BOOK_INFO[b].title.toLowerCase()}`).join(', ')
+    ok = await confirm({
+      title: 'Replace all data?',
+      message: `Everything stored now (${now}) is replaced by the ${plural(counts.accounts, 'account')} and ${plural(counts.records, 'record')} in this file, in every book and on every device.`,
+      confirmLabel: 'Replace all data',
+      danger: true,
+    })
+  }
   if (!ok)
     return
   importing.value = true
   imported.value = { done: 0, total: 0 }
   try {
-    await importBackup(parsed.value.snapshot, progress => imported.value = progress)
-    toast(`Imported ${plural(summary.value.suppliers, 'supplier')} and ${plural(summary.value.records, 'record')}`, { tone: 'success' })
+    const snapshot = book
+      ? inBook(file.snapshot, book)
+      : file.snapshot
+    await importBackup(snapshot, book, progress => imported.value = progress)
+    toast(book
+      ? `Imported ${describe(book, counts.accounts, counts.records)} into ${BOOK_INFO[book].title}`
+      : `Imported ${plural(counts.accounts, 'account')} and ${plural(counts.records, 'record')}`, { tone: 'success' })
     resetImport()
   }
   catch (error) {
@@ -175,7 +219,7 @@ async function onSignOut(): Promise<void> {
         Backup
       </h2>
       <p class="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
-        Download every supplier and record as a JSON file. Keep one before large changes.
+        Download every book (suppliers, customers and government) as one JSON file. Keep one before large changes.
       </p>
       <button type="button" class="btn btn-secondary mt-4" :disabled="downloading" @click="downloadBackup">
         <AppSpinner v-if="downloading" class="size-4" />
@@ -197,8 +241,9 @@ async function onSignOut(): Promise<void> {
         Import or migrate
       </h2>
       <p class="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
-        Restore a backup from this app, or bring over the file from the old app's <strong class="font-medium text-zinc-700 dark:text-zinc-300">Backup</strong> button.
-        Importing replaces all current data.
+        Restore a backup from this app, which replaces every book. Or bring over the file from an old app's
+        <strong class="font-medium text-zinc-700 dark:text-zinc-300">Backup</strong> button (the supplier, customer or government app),
+        which replaces the one book it goes into.
       </p>
       <p class="mt-2 text-xs text-zinc-500 dark:text-zinc-400">
         Old-app dates are read in this device's time zone ({{ timeZone }}). Import from a device set to the time zone the records were entered in.
@@ -223,21 +268,41 @@ async function onSignOut(): Promise<void> {
         <p class="text-sm font-medium">
           {{ kindLabel }}
         </p>
+        <div v-if="parsed.book" class="mt-3">
+          <p class="label">
+            Import into
+          </p>
+          <SegmentedControl v-model="target" class="mt-1.5" :options="bookOptions" label="Import into" />
+          <p v-if="parsed.kind === 'legacy-customers'" class="mt-1.5 text-xs text-zinc-500 dark:text-zinc-400">
+            The old customer and government apps save the same kind of file. Pick the book this one belongs to.
+          </p>
+        </div>
         <dl class="mt-3 grid grid-cols-2 gap-x-6 gap-y-2 text-sm sm:grid-cols-3">
-          <div>
+          <template v-if="parsed.book">
+            <div>
+              <dt class="label">
+                {{ capitalize(targetInfo.many) }}
+              </dt>
+              <dd class="font-medium tabular">
+                {{ summary.accounts.toLocaleString('en-US') }}
+              </dd>
+            </div>
+            <div>
+              <dt class="label">
+                Records
+              </dt>
+              <dd class="font-medium tabular">
+                {{ summary.records.toLocaleString('en-US') }}
+              </dd>
+            </div>
+          </template>
+          <div v-for="book in parsed.book ? [] : BOOKS" :key="book">
             <dt class="label">
-              Suppliers
+              {{ BOOK_INFO[book].title }}
             </dt>
             <dd class="font-medium tabular">
-              {{ summary.suppliers.toLocaleString('en-US') }}
-            </dd>
-          </div>
-          <div>
-            <dt class="label">
-              Records
-            </dt>
-            <dd class="font-medium tabular">
-              {{ summary.records.toLocaleString('en-US') }}
+              {{ summary.books[book].accounts.toLocaleString('en-US') }}
+              <span class="font-normal text-zinc-500 dark:text-zinc-400">· {{ plural(summary.books[book].records, 'record') }}</span>
             </dd>
           </div>
           <div>
@@ -279,7 +344,7 @@ async function onSignOut(): Promise<void> {
         <div class="mt-4 flex flex-wrap gap-2">
           <button type="button" class="btn btn-danger" :disabled="importing" @click="runImport">
             <AppSpinner v-if="importing" class="size-4" />
-            {{ importing ? (finishing ? 'Finishing…' : `Importing… ${percent(imported)}`) : 'Replace all data with this file' }}
+            {{ importing ? (finishing ? 'Finishing…' : `Importing… ${percent(imported)}`) : parsed.book ? `Replace ${targetInfo.title} with this file` : 'Replace all data with this file' }}
           </button>
           <button type="button" class="btn btn-ghost" :disabled="importing" @click="resetImport">
             Cancel
@@ -293,7 +358,7 @@ async function onSignOut(): Promise<void> {
             Starting…
           </template>
           <template v-else>
-            Sent {{ imported.done.toLocaleString('en-US') }} of {{ imported.total.toLocaleString('en-US') }} suppliers and records. Keep this page open.
+            Sent {{ imported.done.toLocaleString('en-US') }} of {{ imported.total.toLocaleString('en-US') }} {{ parsed.book ? targetInfo.many : 'accounts' }} and records. Keep this page open.
           </template>
         </ProgressBar>
       </div>
@@ -312,7 +377,7 @@ async function onSignOut(): Promise<void> {
     </section>
 
     <p class="mt-6 text-center text-xs text-zinc-400 tabular">
-      Supplier Records v{{ version }} · Data stored in Cloudflare D1
+      Account Records v{{ version }} · Data stored in Cloudflare D1
     </p>
   </div>
 </template>

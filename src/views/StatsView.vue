@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { SupplierSummary } from '../../shared/types.ts'
+import type { AccountSummary } from '../../shared/types.ts'
 import type { PeriodRow } from '~/lib/queries.ts'
 import { useLocalStorage } from '@vueuse/core'
 import { computed, ref, watch } from 'vue'
@@ -9,18 +9,20 @@ import PageHeader from '~/components/PageHeader.vue'
 import SegmentedControl from '~/components/SegmentedControl.vue'
 import SkeletonRows from '~/components/SkeletonRows.vue'
 import StatTile from '~/components/StatTile.vue'
+import { accountPath, capitalize, useBook } from '~/lib/books.ts'
 import { formatCents, formatMonth, plural } from '~/lib/format.ts'
 import { useProgressive } from '~/lib/progressive.ts'
 import { periodTotals } from '~/lib/queries.ts'
-import { db, supplierById, sync } from '~/lib/store.ts'
+import { accountById, accountsByName, db, monthsByBook, sync } from '~/lib/store.ts'
 import { toast } from '~/lib/toast.ts'
 
 type Metric = 'invoiced' | 'paid'
 type Grain = 'all' | 'year' | 'quarter' | 'month'
 
-const metric = useLocalStorage<Metric>('supplier-records:stats-metric', 'invoiced')
-const grain = useLocalStorage<Grain>('supplier-records:stats-grain', 'year')
-const period = useLocalStorage('supplier-records:stats-period', '')
+const { book, info } = useBook()
+const metric = useLocalStorage<Metric>('account-records:stats-metric', 'invoiced')
+const grain = useLocalStorage<Grain>('account-records:stats-grain', 'year')
+const period = useLocalStorage('account-records:stats-period', '')
 
 const metricOptions = [
   { value: 'invoiced', label: 'Invoiced' },
@@ -66,7 +68,7 @@ const periods = computed(() => {
   if (grain.value === 'all')
     return []
   const keys = new Set<string>()
-  for (const month of db.months) {
+  for (const month of monthsByBook.value[book]) {
     const count = metric.value === 'invoiced'
       ? month.invoiceCount
       : month.chequeCount
@@ -82,7 +84,7 @@ watch(periods, (list) => {
     period.value = list[0]!
 }, { immediate: true })
 
-// All time comes from the totals kept per supplier; a period asks the server,
+// All time comes from the totals kept per account; a period asks the server,
 // which adds up its months.
 
 const periodRows = ref<{ key: string, rows: PeriodRow[] } | null>(null)
@@ -102,7 +104,7 @@ async function loadPeriod(): Promise<void> {
   const [from, to] = monthsOf(period.value)
   fetching.value++
   try {
-    const rows = await periodTotals(metric.value, from, to, db.revision)
+    const rows = await periodTotals(book, metric.value, from, to, db.revision)
     if (periodKey.value === key) {
       periodRows.value = { key, rows }
       failed.value = null
@@ -133,28 +135,28 @@ function retry(): void {
   void loadPeriod()
 }
 
-interface Row { supplier: SupplierSummary, amount: number, count: number }
+interface Row { account: AccountSummary, amount: number, count: number }
 
 const result = computed(() => {
   let rows: Row[] = []
   if (grain.value === 'all') {
-    for (const supplier of db.suppliers) {
+    for (const account of accountsByName.value[book]) {
       const amount = metric.value === 'invoiced'
-        ? supplier.invoiced
-        : supplier.paid
+        ? account.invoiced
+        : account.paid
       const count = metric.value === 'invoiced'
-        ? supplier.invoiceCount
-        : supplier.chequeCount
+        ? account.invoiceCount
+        : account.chequeCount
       if (amount !== 0)
-        rows.push({ supplier, amount, count })
+        rows.push({ account, amount, count })
     }
   }
   else if (periodRows.value && periodRows.value.key === periodKey.value) {
     rows = periodRows.value.rows.flatMap((row) => {
-      const supplier = supplierById.value.get(row.supplierId)
-      return supplier
+      const account = accountById.value.get(row.accountId)
+      return account
         ? [
-            { supplier, amount: row.amount, count: row.count },
+            { account, amount: row.amount, count: row.count },
           ]
         : []
     })
@@ -176,7 +178,7 @@ const loading = computed(() => periodKey.value !== null && periodRows.value?.key
 /** All time comes from the totals the server keeps, which catch up once local changes are saved. */
 const updating = computed(() => !loading.value && (fetching.value > 0 || (periodKey.value === null && sync.pending > 0)))
 
-// Thousands of suppliers render a couple of hundred rows at a time.
+// Thousands of accounts render a couple of hundred rows at a time.
 const { limit, sentinel } = useProgressive({ step: 200, reset: periodKey })
 const shownRows = computed(() => result.value.rows.slice(0, limit.value))
 
@@ -202,7 +204,7 @@ function barWidth(amount: number): string {
 
 <template>
   <div class="mx-auto max-w-5xl px-4 py-5 sm:px-6 lg:px-8 lg:py-7">
-    <PageHeader title="Statistics" :subtitle="`${metric === 'invoiced' ? 'Invoice amounts by invoice date' : 'Cheque amounts by cheque date'}, per supplier`" />
+    <PageHeader title="Statistics" :eyebrow="info.title" :subtitle="`${metric === 'invoiced' ? 'Invoice amounts by invoice date' : 'Cheque amounts by cheque date'}, per ${info.one}`" />
 
     <div class="mt-5 flex flex-wrap items-center gap-2">
       <SegmentedControl v-model="metric" :options="metricOptions" label="Amount" />
@@ -219,8 +221,8 @@ function barWidth(amount: number): string {
 
     <div class="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-3">
       <StatTile :label="metric === 'invoiced' ? 'Total invoiced' : 'Total paid'" :value="loadFailed ? '—' : formatCents(result.total)" :hint="scope" :loading="loading" :updating="updating" />
-      <StatTile label="Suppliers" :value="loadFailed ? '—' : result.rows.length.toLocaleString('en-US')" :hint="loadFailed ? '' : plural(result.count, 'record')" :loading="loading" :updating="updating" />
-      <StatTile class="max-lg:col-span-2" label="Largest" :value="largest ? largest.supplier.name : '—'" :hint="largest ? `${formatCents(largest.amount)} · ${share(largest.amount)}` : ''" :loading="loading" :updating="updating" />
+      <StatTile :label="capitalize(info.many)" :value="loadFailed ? '—' : result.rows.length.toLocaleString('en-US')" :hint="loadFailed ? '' : plural(result.count, 'record')" :loading="loading" :updating="updating" />
+      <StatTile class="max-lg:col-span-2" label="Largest" :value="largest ? largest.account.name : '—'" :hint="largest ? `${formatCents(largest.amount)} · ${share(largest.amount)}` : ''" :loading="loading" :updating="updating" />
     </div>
 
     <div class="card mt-4 overflow-clip">
@@ -228,7 +230,7 @@ function barWidth(amount: number): string {
         <thead>
           <tr class="border-b border-zinc-100 text-xs text-zinc-500 dark:border-zinc-800 dark:text-zinc-400 [&>th]:px-4 [&>th]:py-2.5 [&>th]:font-medium">
             <th class="text-left">
-              Supplier
+              {{ capitalize(info.one) }}
             </th>
             <th class="hidden w-[40%] text-left sm:table-cell">
               <span class="sr-only">Share of total</span>
@@ -242,10 +244,10 @@ function barWidth(amount: number): string {
           </tr>
         </thead>
         <tbody class="divide-y divide-zinc-100 dark:divide-zinc-800">
-          <tr v-for="row in shownRows" :key="row.supplier.id" class="hover:bg-zinc-50 dark:hover:bg-zinc-800/40 [&>td]:px-4 [&>td]:py-2.5">
+          <tr v-for="row in shownRows" :key="row.account.id" class="hover:bg-zinc-50 dark:hover:bg-zinc-800/40 [&>td]:px-4 [&>td]:py-2.5">
             <td class="max-w-0 truncate">
-              <RouterLink :to="`/suppliers/${row.supplier.id}`" class="font-medium hover:underline" :title="`${row.supplier.name}: ${plural(row.count, 'record')}`">
-                {{ row.supplier.name }}
+              <RouterLink :to="accountPath(row.account)" class="font-medium hover:underline" :title="`${row.account.name}: ${plural(row.count, 'record')}`">
+                {{ row.account.name }}
               </RouterLink>
             </td>
             <td class="hidden sm:table-cell">

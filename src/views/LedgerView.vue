@@ -13,6 +13,7 @@ import IconReceipt from '~icons/lucide/receipt'
 import IconSearch from '~icons/lucide/search'
 import IconTrash from '~icons/lucide/trash'
 import IconX from '~icons/lucide/x'
+import AccountDialog from '~/components/AccountDialog.vue'
 import AppSpinner from '~/components/AppSpinner.vue'
 import DateInput from '~/components/DateInput.vue'
 import EmptyState from '~/components/EmptyState.vue'
@@ -23,11 +24,11 @@ import RecordDialog from '~/components/RecordDialog.vue'
 import SegmentedControl from '~/components/SegmentedControl.vue'
 import SkeletonRows from '~/components/SkeletonRows.vue'
 import StatTile from '~/components/StatTile.vue'
-import SupplierDialog from '~/components/SupplierDialog.vue'
+import { accountPath, bookPath, capitalize, useBook } from '~/lib/books.ts'
 import { confirm } from '~/lib/confirm.ts'
 import { formatCents, plural } from '~/lib/format.ts'
 import { useProgressive } from '~/lib/progressive.ts'
-import { addRecord, deleteRecord, deleteSupplier, openLedger, restoreRecord, scopeKey, supplierById, updateRecord } from '~/lib/store.ts'
+import { accountById, addRecord, deleteAccount, deleteRecord, openLedger, restoreRecord, scopeKey, updateRecord } from '~/lib/store.ts'
 import { toast } from '~/lib/toast.ts'
 import { yearOf } from '../../shared/dates.ts'
 import { isPaid, isPending } from '../../shared/types.ts'
@@ -37,13 +38,24 @@ const route = useRoute()
 const router = useRouter()
 const wide = useMediaQuery('(min-width: 1280px)')
 
-const supplier = computed(() => supplierById.value.get(props.id))
+const { book, info } = useBook()
+const account = computed(() => accountById.value.get(props.id))
+
+// An address with another book's name in it, from an old link: go to the right one.
+watch(account, (found) => {
+  if (found && found.book !== book) {
+    void router.replace({
+      path: accountPath(found),
+      query: route.query,
+    })
+  }
+}, { immediate: true })
 
 // Filters
 
 const currentYear = new Date().getFullYear()
-/** 'all' or a four-digit year, shared by every supplier. */
-const year = useLocalStorage('supplier-records:ledger-year', String(currentYear))
+/** 'all' or a four-digit year, shared by every account. */
+const year = useLocalStorage('account-records:ledger-year', String(currentYear))
 const status = ref<'all' | 'unpaid' | 'paid'>('all')
 const query = ref('')
 const showRange = ref(false)
@@ -89,16 +101,16 @@ watch(() => ledger.value?.stale, (stale) => {
 
 const allRecords = computed(() => ledger.value?.records ?? [])
 const loading = computed(() => !!ledger.value?.loading && !ledger.value.complete)
-/** Nothing has arrived yet for a supplier that has records. */
-const firstLoad = computed(() => loading.value && allRecords.value.length === 0 && (supplier.value?.recordCount ?? 0) > 0)
+/** Nothing has arrived yet for an account that has records. */
+const firstLoad = computed(() => loading.value && allRecords.value.length === 0 && (account.value?.recordCount ?? 0) > 0)
 /** Changed elsewhere: the records on screen are being read again. */
 const reloading = computed(() => !!ledger.value?.loading && !!ledger.value.complete)
 
-/** The years last loaded for this supplier, kept while another scope loads. */
+/** The years last loaded for this account, kept while another scope loads. */
 const knownYears = ref<{ id: string, years: number[] }>({ id: '', years: [] })
 watch(() => ledger.value?.years, (list) => {
   if (list?.length && ledger.value)
-    knownYears.value = { id: ledger.value.supplierId, years: list }
+    knownYears.value = { id: ledger.value.accountId, years: list }
 }, { immediate: true })
 
 const years = computed(() => {
@@ -296,12 +308,12 @@ function saveDialog(fields: RecordFields): void {
   }
 }
 
-// Supplier actions
+// Account actions
 
 const renameOpen = ref(false)
 
-async function removeSupplier(): Promise<void> {
-  const target = supplier.value
+async function removeAccount(): Promise<void> {
+  const target = account.value
   if (!target)
     return
   const count = target.recordCount
@@ -309,15 +321,15 @@ async function removeSupplier(): Promise<void> {
     title: `Delete ${target.name}?`,
     message: count
       ? `This also deletes its ${plural(count, 'record')}. This cannot be undone here; download a backup first if you may need them.`
-      : 'This supplier has no records.',
-    confirmLabel: 'Delete supplier',
+      : `This ${info.one} has no records.`,
+    confirmLabel: `Delete ${info.one}`,
     danger: true,
   })
   if (!ok)
     return
-  deleteSupplier(target.id)
+  deleteAccount(target.id)
   toast(`Deleted ${target.name}`)
-  await router.push('/')
+  await router.push(bookPath(book))
 }
 
 const statusOptions = [
@@ -328,13 +340,13 @@ const statusOptions = [
 </script>
 
 <template>
-  <div v-if="supplier" class="mx-auto max-w-[1600px] px-4 py-5 sm:px-6 lg:px-8 lg:py-7">
-    <PageHeader :title="supplier.name" :subtitle="`${plural(supplier.recordCount, 'record')} in total`">
+  <div v-if="account" class="mx-auto max-w-[1600px] px-4 py-5 sm:px-6 lg:px-8 lg:py-7">
+    <PageHeader :title="account.name" :eyebrow="info.title" :subtitle="`${plural(account.recordCount, 'record')} in total`">
       <template #actions>
-        <button type="button" class="btn btn-ghost btn-icon" title="Rename supplier" aria-label="Rename supplier" @click="renameOpen = true">
+        <button type="button" class="btn btn-ghost btn-icon" :title="`Rename ${info.one}`" :aria-label="`Rename ${info.one}`" @click="renameOpen = true">
           <IconPencil class="size-4" />
         </button>
-        <button type="button" class="btn btn-ghost btn-icon hover:text-red-600 dark:hover:text-red-400" title="Delete supplier" aria-label="Delete supplier" @click="removeSupplier">
+        <button type="button" class="btn btn-ghost btn-icon hover:text-red-600 dark:hover:text-red-400" :title="`Delete ${info.one}`" :aria-label="`Delete ${info.one}`" @click="removeAccount">
           <IconTrash class="size-4" />
         </button>
         <button v-if="!wide" type="button" class="btn btn-primary ml-1" @click="openRecord(null)">
@@ -410,7 +422,7 @@ const statusOptions = [
       <StatTile label="Invoiced" :value="formatCents(totals.invoiced)" :hint="scopeLabel" :loading="firstLoad" :updating="loading || reloading" />
       <StatTile label="Paid" :value="formatCents(totals.paid)" :hint="scopeLabel" :loading="firstLoad" :updating="loading || reloading" />
       <StatTile label="Unpaid invoices" :value="formatCents(totals.unpaidAmount)" :hint="plural(totals.unpaidCount, 'invoice')" :loading="firstLoad" :updating="loading || reloading" />
-      <StatTile label="Shown" :value="String(rows.length)" :hint="`of ${plural(supplier.recordCount, 'record')}`" :loading="firstLoad" :updating="loading || reloading" />
+      <StatTile label="Shown" :value="String(rows.length)" :hint="`of ${plural(account.recordCount, 'record')}`" :loading="firstLoad" :updating="loading || reloading" />
     </div>
 
     <!-- Records -->
@@ -459,7 +471,7 @@ const statusOptions = [
           <SkeletonRows :rows="6" label="Loading records…" />
         </div>
         <div v-else-if="!loading" class="card">
-          <EmptyState :title="supplier.recordCount ? 'No records match these filters' : 'No records yet'" description="Add the first invoice for this supplier.">
+          <EmptyState :title="account.recordCount ? 'No records match these filters' : 'No records yet'" :description="`Add the first invoice for this ${info.one}.`">
             <template #icon>
               <IconReceipt class="size-5" />
             </template>
@@ -472,15 +484,15 @@ const statusOptions = [
     </div>
 
     <RecordDialog v-model:open="dialogOpen" :record="dialogRecord" @save="saveDialog" @delete="removeRecord" />
-    <SupplierDialog v-model:open="renameOpen" :supplier="supplier" />
+    <AccountDialog v-model:open="renameOpen" :book="book" :account="account" />
   </div>
 
   <div v-else class="mx-auto max-w-3xl px-4 py-5 sm:px-6 lg:px-8 lg:py-7">
-    <PageHeader title="Supplier not found" />
+    <PageHeader :title="`${capitalize(info.one)} not found`" :eyebrow="info.title" />
     <div class="card mt-5">
-      <EmptyState title="This supplier does not exist" description="It may have been deleted on another device.">
-        <RouterLink to="/" class="btn btn-secondary">
-          Back to overview
+      <EmptyState :title="`This ${info.one} does not exist`" description="It may have been deleted on another device.">
+        <RouterLink :to="bookPath(book)" class="btn btn-secondary">
+          Back to {{ info.title.toLowerCase() }}
         </RouterLink>
       </EmptyState>
     </div>

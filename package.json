@@ -1,7 +1,7 @@
 {
-  "name": "supplier-records",
+  "name": "account-records",
   "type": "module",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "private": true,
   "packageManager": "pnpm@12.29.0",
   "engines": {

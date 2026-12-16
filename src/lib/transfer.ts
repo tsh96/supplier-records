@@ -1,9 +1,11 @@
 // Backups and imports move data in chunks, so neither the browser nor the
 // Worker ever holds one huge request.
 
+import type { Book } from '../../shared/books.ts'
 import type { ExportPage, Snapshot } from '../../shared/types.ts'
+import { BOOKS } from '../../shared/books.ts'
 import { api, ApiError } from './api.ts'
-import { db, reloadAll, settle, totals } from './store.ts'
+import { reloadAll, settle, totals } from './store.ts'
 
 export interface Progress { done: number, total: number }
 
@@ -24,7 +26,7 @@ async function retrying<T>(run: () => Promise<T>, attempts = 6): Promise<T> {
 }
 
 /**
- * The server's data as a backup file, one supplier or record per line. Starts
+ * The server's data, every book, as a backup file, one account or record per line. Starts
  * over if something changes on the server while the pages come in.
  */
 export async function downloadBackup(onProgress: (progress: Progress) => void): Promise<Blob> {
@@ -49,8 +51,8 @@ async function readBackup(onProgress: (progress: Progress) => void): Promise<Blo
     if (revision === null) {
       revision = page.revision
       total = page.total ?? 0
-      const suppliers = (page.suppliers ?? []).map(s => JSON.stringify(s)).join(',\n')
-      parts.push(`{"format":"supplier-records","version":2,"exportedAt":${JSON.stringify(exportedAt)},\n"suppliers":[\n${suppliers}\n],\n"records":[\n`)
+      const accounts = (page.accounts ?? []).map(a => JSON.stringify(a)).join(',\n')
+      parts.push(`{"format":"account-records","version":3,"exportedAt":${JSON.stringify(exportedAt)},\n"accounts":[\n${accounts}\n],\n"records":[\n`)
     }
     else if (page.revision !== revision) {
       return null
@@ -77,20 +79,21 @@ async function readBackup(onProgress: (progress: Progress) => void): Promise<Blo
 const CHUNK = 1000
 
 /**
- * Replaces everything on the server with `snapshot`. The server stages the
- * chunks and swaps them in at the end, so a failure part way changes nothing.
+ * Replaces one book on the server with `snapshot`, whose accounts are all in
+ * that book, or every book when `book` is null. The server stages the chunks
+ * and puts them in at the end, so a failure part way changes nothing.
  */
-export async function importBackup(snapshot: Snapshot, onProgress: (progress: Progress) => void): Promise<void> {
+export async function importBackup(snapshot: Snapshot, book: Book | null, onProgress: (progress: Progress) => void): Promise<void> {
   await settle()
-  const { id } = await api<{ id: string }>('POST', '/import')
-  const total = snapshot.suppliers.length + snapshot.records.length
-  const expected = { suppliers: snapshot.suppliers.length, records: snapshot.records.length }
+  const { id } = await api<{ id: string }>('POST', '/import', { book })
+  const total = snapshot.accounts.length + snapshot.records.length
+  const expected = { accounts: snapshot.accounts.length, records: snapshot.records.length }
   let done = 0
   let seq = 0
   onProgress({ done, total })
   try {
     const parts = [
-      ['suppliers', snapshot.suppliers],
+      ['accounts', snapshot.accounts],
       ['records', snapshot.records],
     ] as const
     for (const [kind, items] of parts) {
@@ -102,7 +105,7 @@ export async function importBackup(snapshot: Snapshot, onProgress: (progress: Pr
         onProgress({ done, total })
       }
     }
-    await commit(id, expected)
+    await commit(id, book, expected)
   }
   catch (error) {
     void api('DELETE', `/import/${id}`).catch(() => {})
@@ -111,7 +114,7 @@ export async function importBackup(snapshot: Snapshot, onProgress: (progress: Pr
   await reloadAll()
 }
 
-async function commit(id: string, expected: { suppliers: number, records: number }): Promise<void> {
+async function commit(id: string, book: Book | null, expected: { accounts: number, records: number }): Promise<void> {
   let attempts = 0
   try {
     await retrying(async () => {
@@ -124,7 +127,15 @@ async function commit(id: string, expected: { suppliers: number, records: number
     if (!(attempts > 1 && error instanceof ApiError && error.status === 409))
       throw error
     await reloadAll()
-    if (db.suppliers.length !== expected.suppliers || totals.value.records !== expected.records)
+    let accounts = 0
+    let records = 0
+    for (const b of book
+      ? [book]
+      : BOOKS) {
+      accounts += totals.value[b].accounts
+      records += totals.value[b].records
+    }
+    if (accounts !== expected.accounts || records !== expected.records)
       throw error
   }
 }

@@ -5,7 +5,7 @@ const D1_DATABASE_ID = '00000000-0000-4000-8000-000000000000'
 
 export default defineConfig({
   worker: {
-    name: 'supplier-records',
+    name: 'account-records',
     compatibilityDate: '2026-12-08',
     entrypoint,
     assets: {
@@ -16,7 +16,7 @@ export default defineConfig({
     observability: { enabled: true },
     env: {
       DB: bindings.d1({
-        name: 'supplier-records',
+        name: 'account-records',
         // Replace with the id printed by `cf d1 create` before the first deploy
         // (README, "Deploy"). The placeholder only names the local database.
         id: D1_DATABASE_ID,

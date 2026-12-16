@@ -1,5 +1,7 @@
+import type { Book } from '../shared/books.ts'
 import type { LedgerScope } from '../shared/types.ts'
 import { z } from 'zod'
+import { BOOKS, isBook } from '../shared/books.ts'
 import { isValidDate } from '../shared/dates.ts'
 import { HttpError } from './http.ts'
 
@@ -10,10 +12,11 @@ const cents = z.int().min(-1_000_000_000_000).max(1_000_000_000_000)
 const shortText = z.string().max(200)
 const timestamp = z.int().nonnegative()
 
-export const supplierName = z.string().trim().min(1, 'Supplier name is required.').max(120)
+export const book = z.enum(BOOKS, 'Expected a book: supplier, customer or government.')
+export const accountName = z.string().trim().min(1, 'A name is required.').max(120)
 
-export const supplierCreate = z.object({ id, name: supplierName })
-export const supplierUpdate = z.object({ name: supplierName })
+export const accountCreate = z.object({ id, book, name: accountName })
+export const accountUpdate = z.object({ name: accountName })
 
 const recordFields = {
   invoiceDate: date,
@@ -27,7 +30,7 @@ const recordFields = {
 
 export const recordCreate = z.object({
   id,
-  supplierId: id,
+  accountId: id,
   invoiceDate: recordFields.invoiceDate.default(null),
   invoiceNo: recordFields.invoiceNo.default(''),
   invoiceAmount: recordFields.invoiceAmount.default(0),
@@ -42,16 +45,17 @@ export const recordPatch = z.object(recordFields).partial().refine(
   'Nothing to update.',
 )
 
-const importedSupplier = z.object({
+const importedAccount = z.object({
   id,
-  name: supplierName,
+  book,
+  name: accountName,
   createdAt: timestamp,
   updatedAt: timestamp,
 })
 
 const importedRecord = z.object({
   id,
-  supplierId: id,
+  accountId: id,
   ...recordFields,
   createdAt: timestamp,
   updatedAt: timestamp,
@@ -60,22 +64,34 @@ const importedRecord = z.object({
 /** Chunks of an import, numbered from 1 in the order they are sent. */
 const seq = z.int().min(1)
 
-export const importSuppliers = z.object({
+/** Which book an import replaces; none for every book. */
+export const importStart = z.object({
+  book: book.nullable().default(null),
+})
+export const importAccounts = z.object({
   seq,
-  suppliers: z.array(importedSupplier).min(1).max(5000),
+  accounts: z.array(importedAccount).min(1).max(5000),
 })
 export const importRecords = z.object({
   seq,
   records: z.array(importedRecord).min(1).max(5000),
 })
 export const importCommit = z.object({
-  suppliers: z.int().nonnegative(),
+  accounts: z.int().nonnegative(),
   records: z.int().nonnegative(),
 })
 
-export const pendingSuppliers = z.array(id).min(1).max(50)
+export const pendingAccounts = z.array(id).min(1).max(50)
 
-/** The scope of `GET /api/suppliers/:id/records`: `?year=YYYY|all`, or `?field=invoice|cheque&from=&to=`. */
+/** The `?book=` of reads that cover one book. */
+export function bookParam(params: URLSearchParams): Book {
+  const value = params.get('book')
+  if (!isBook(value))
+    throw new HttpError(400, 'Expected book to be supplier, customer or government.')
+  return value
+}
+
+/** The scope of `GET /api/accounts/:id/records`: `?year=YYYY|all`, or `?field=invoice|cheque&from=&to=`. */
 export function ledgerScope(params: URLSearchParams): LedgerScope {
   const year = params.get('year')
   const from = params.get('from') || null

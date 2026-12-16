@@ -13,7 +13,7 @@ if (!id) {
 }
 const args = process.argv.slice(2)
 if (!args.includes('--local') && id.startsWith('00000000-')) {
-  console.error('cloudflare.config.ts still has the placeholder database id. Run `pnpm cf d1 create --name supplier-records` and paste its id first.')
+  console.error('cloudflare.config.ts still has the placeholder database id. Run `pnpm cf d1 create --name account-records` and paste its id first.')
   process.exit(1)
 }
 const result = spawnSync('cf', [

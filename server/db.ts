@@ -1,21 +1,30 @@
-import type { ExportPage, LedgerPage, LedgerRecord, LedgerScope, MonthTotals, RecordFields, Supplier, SuppliersResponse, SupplierSummary, WriteResult } from '../shared/types.ts'
+import type { Book } from '../shared/books.ts'
+import type { Account, AccountsResponse, AccountSummary, ExportPage, LedgerPage, LedgerRecord, LedgerScope, MonthTotals, RecordFields, WriteResult } from '../shared/types.ts'
+import { BOOK_INFO } from '../shared/books.ts'
 import { HttpError } from './http.ts'
 
-const SUPPLIER_COLUMNS = 'id, name, created_at AS createdAt, updated_at AS updatedAt'
+const ACCOUNT_COLUMNS = 'id, book, name, created_at AS createdAt, updated_at AS updatedAt'
 
-const SUMMARY_COLUMNS = `${SUPPLIER_COLUMNS}, revision, record_count AS recordCount,
+const SUMMARY_COLUMNS = `${ACCOUNT_COLUMNS}, revision, record_count AS recordCount,
   pending_count AS pendingCount, pending_amount AS pendingAmount, oldest_pending AS oldestPending,
   invoiced, invoice_count AS invoiceCount, paid, cheque_count AS chequeCount`
 
-const MONTH_COLUMNS = 'month, invoiced, invoice_count AS invoiceCount, paid, cheque_count AS chequeCount'
+const MONTH_COLUMNS = 'book, month, invoiced, invoice_count AS invoiceCount, paid, cheque_count AS chequeCount'
 
-const RECORD_COLUMNS = `id, supplier_id AS supplierId,
+const RECORD_COLUMNS = `id, account_id AS accountId,
   invoice_date AS invoiceDate, invoice_no AS invoiceNo, invoice_amount AS invoiceAmount,
   cheque_date AS chequeDate, cheque_no AS chequeNo, cheque_amount AS chequeAmount,
   remark, created_at AS createdAt, updated_at AS updatedAt`
 
-const RECORD_INSERT_COLUMNS = `id, supplier_id, invoice_date, invoice_no, invoice_amount,
-  cheque_date, cheque_no, cheque_amount, remark, created_at, updated_at`
+/** Every column of the tables an import fills, in one order for copying between them. */
+const TABLE_COLUMNS = {
+  accounts: `id, book, name, created_at, updated_at, revision, record_count, pending_count, pending_amount,
+    oldest_pending, invoiced, invoice_count, paid, cheque_count`,
+  records: `id, account_id, book, invoice_date, invoice_no, invoice_amount,
+    cheque_date, cheque_no, cheque_amount, remark, created_at, updated_at`,
+  account_months: 'account_id, month, book, invoiced, invoice_count, paid, cheque_count',
+  months: 'book, month, invoiced, invoice_count, paid, cheque_count',
+}
 
 const FIELD_COLUMNS: Record<keyof RecordFields, string> = {
   invoiceDate: 'invoice_date',
@@ -38,27 +47,31 @@ const META_REVISION = 'SELECT revision FROM meta WHERE id = 1'
 /** The tables an import replaces, in the order they are dropped. */
 const STAGED = [
   'records',
-  'suppliers',
-  'supplier_months',
+  'accounts',
+  'account_months',
   'months',
 ] as const
 
+function noun(book: Book): string {
+  return BOOK_INFO[book].one
+}
+
 // Reading
 
-export async function listSuppliers(db: D1Database, known: number | null): Promise<SuppliersResponse> {
+export async function listAccounts(db: D1Database, known: number | null): Promise<AccountsResponse> {
   if (known !== null) {
     const meta = await db.prepare(META_REVISION).first<{ revision: number }>()
     if (meta!.revision === known)
       return { revision: known, unchanged: true }
   }
-  const [meta, suppliers, months] = await db.batch<unknown>([
+  const [meta, accounts, months] = await db.batch<unknown>([
     db.prepare(META_REVISION),
-    db.prepare(`SELECT ${SUMMARY_COLUMNS} FROM suppliers ORDER BY name COLLATE NOCASE`),
-    db.prepare(`SELECT ${MONTH_COLUMNS} FROM months ORDER BY month`),
+    db.prepare(`SELECT ${SUMMARY_COLUMNS} FROM accounts ORDER BY book, name COLLATE NOCASE`),
+    db.prepare(`SELECT ${MONTH_COLUMNS} FROM months ORDER BY book, month`),
   ])
   return {
     revision: (meta!.results[0] as { revision: number }).revision,
-    suppliers: suppliers!.results as SupplierSummary[],
+    accounts: accounts!.results as AccountSummary[],
     months: months!.results as MonthTotals[],
   }
 }
@@ -70,28 +83,28 @@ function stripRowids(rows: Row[]): LedgerRecord[] {
 }
 
 /**
- * One page of a supplier's records in a scope. Undated records come first,
+ * One page of an account's records in a scope. Undated records come first,
  * in insertion order, then dated ones by invoice date; the cursor remembers
  * where the page ended, so pages never overlap or skip.
  */
-export async function ledgerPage(db: D1Database, supplierId: string, scope: LedgerScope, cursor: string | null, limit = 1000): Promise<LedgerPage> {
+export async function ledgerPage(db: D1Database, accountId: string, scope: LedgerScope, cursor: string | null, limit = 1000): Promise<LedgerPage> {
   const position = parseCursor(cursor, scope)
   const statements = [
-    db.prepare('SELECT revision FROM suppliers WHERE id = ?1').bind(supplierId),
+    db.prepare('SELECT revision FROM accounts WHERE id = ?1').bind(accountId),
   ]
   if (position.phase === 'undated')
-    statements.push(undatedQuery(db, supplierId, scope, position.rowid, limit))
-  statements.push(datedQuery(db, supplierId, scope, position.phase === 'dated'
+    statements.push(undatedQuery(db, accountId, scope, position.rowid, limit))
+  statements.push(datedQuery(db, accountId, scope, position.phase === 'dated'
     ? position
     : { date: '', rowid: 0 }, limit))
   if (cursor === null) {
-    statements.push(db.prepare(`SELECT DISTINCT CAST(substr(month, 1, 4) AS INTEGER) AS year FROM supplier_months
-      WHERE supplier_id = ?1 AND invoice_count > 0 ORDER BY year DESC`).bind(supplierId))
+    statements.push(db.prepare(`SELECT DISTINCT CAST(substr(month, 1, 4) AS INTEGER) AS year FROM account_months
+      WHERE account_id = ?1 AND invoice_count > 0 ORDER BY year DESC`).bind(accountId))
   }
   const results = await db.batch<unknown>(statements)
-  const supplier = results[0]!.results[0] as { revision: number } | undefined
-  if (!supplier)
-    throw new HttpError(404, 'Supplier not found.')
+  const account = results[0]!.results[0] as { revision: number } | undefined
+  if (!account)
+    throw new HttpError(404, 'Account not found.')
 
   let rows: Row[]
   let next: string | null
@@ -123,7 +136,7 @@ export async function ledgerPage(db: D1Database, supplierId: string, scope: Ledg
   const page: LedgerPage = {
     records: stripRowids(rows),
     next,
-    revision: supplier.revision,
+    revision: account.revision,
   }
   if (cursor === null)
     page.years = (results.at(-1)!.results as { year: number }[]).map(r => r.year)
@@ -176,17 +189,17 @@ function chequeFilter(scope: LedgerScope, params: unknown[]): string {
   return sql || ' AND cheque_date IS NOT NULL'
 }
 
-function undatedQuery(db: D1Database, supplierId: string, scope: LedgerScope, after: number, limit: number): D1PreparedStatement {
-  const params: unknown[] = [supplierId, after, limit]
+function undatedQuery(db: D1Database, accountId: string, scope: LedgerScope, after: number, limit: number): D1PreparedStatement {
+  const params: unknown[] = [accountId, after, limit]
   const filter = chequeFilter(scope, params)
   return db.prepare(`SELECT rowid AS _rowid, ${RECORD_COLUMNS} FROM records
-    WHERE supplier_id = ?1 AND invoice_date IS NULL AND rowid > ?2${filter}
+    WHERE account_id = ?1 AND invoice_date IS NULL AND rowid > ?2${filter}
     ORDER BY rowid LIMIT ?3`).bind(...params)
 }
 
-function datedQuery(db: D1Database, supplierId: string, scope: LedgerScope, after: { date: string, rowid: number }, limit: number): D1PreparedStatement {
+function datedQuery(db: D1Database, accountId: string, scope: LedgerScope, after: { date: string, rowid: number }, limit: number): D1PreparedStatement {
   const params: unknown[] = [
-    supplierId,
+    accountId,
     after.date,
     after.rowid,
     limit,
@@ -212,7 +225,7 @@ function datedQuery(db: D1Database, supplierId: string, scope: LedgerScope, afte
   // The lower bound lets the index start at the cursor; the OR then skips the
   // rows on the cursor's own date that came before it.
   return db.prepare(`SELECT rowid AS _rowid, ${RECORD_COLUMNS} FROM records
-    WHERE supplier_id = ?1 AND invoice_date >= ${lowParam}${high}
+    WHERE account_id = ?1 AND invoice_date >= ${lowParam}${high}
       AND (invoice_date > ?2 OR (invoice_date = ?2 AND rowid > ?3))${filter}
     ORDER BY invoice_date, rowid LIMIT ?4`).bind(...params)
 }
@@ -223,52 +236,54 @@ function maxString(a: string, b: string): string {
     : b
 }
 
-/** Pending records of each supplier, oldest invoice first, at most `limit` each. */
-export async function pendingRecords(db: D1Database, supplierIds: string[], limit: number): Promise<LedgerRecord[]> {
-  if (supplierIds.length === 0)
+/** Pending records of each account, oldest invoice first, at most `limit` each. */
+export async function pendingRecords(db: D1Database, accountIds: string[], limit: number): Promise<LedgerRecord[]> {
+  if (accountIds.length === 0)
     return []
   const statement = db.prepare(`SELECT ${RECORD_COLUMNS} FROM records
-    WHERE supplier_id = ?1 AND ${PENDING} ORDER BY invoice_date LIMIT ?2`)
-  const results = await db.batch<LedgerRecord>(supplierIds.map(id => statement.bind(id, limit)))
+    WHERE account_id = ?1 AND ${PENDING} ORDER BY invoice_date LIMIT ?2`)
+  const results = await db.batch<LedgerRecord>(accountIds.map(id => statement.bind(id, limit)))
   return results.flatMap(result => result.results)
 }
 
-/** Pending records whose supplier name, invoice number or remark contains `query`, ignoring case. */
-export async function searchPending(db: D1Database, query: string, limit: number): Promise<{ records: LedgerRecord[], truncated: boolean }> {
+/** Pending records of a book whose account name, invoice number or remark contains `query`, ignoring case. */
+export async function searchPending(db: D1Database, book: Book, query: string, limit: number): Promise<{ records: LedgerRecord[], truncated: boolean }> {
+  // The + keeps SQLite from reading the whole book through the book index:
+  // reading only the pending rows is far less.
   const { results } = await db.prepare(`SELECT ${RECORD_COLUMNS} FROM records
-    WHERE ${PENDING} AND (
-      supplier_id IN (SELECT id FROM suppliers WHERE instr(lower(name), ?1) > 0)
+    WHERE +book = ?3 AND ${PENDING} AND (
+      account_id IN (SELECT id FROM accounts WHERE book = ?3 AND instr(lower(name), ?1) > 0)
       OR instr(lower(invoice_no), ?1) > 0
       OR instr(lower(remark), ?1) > 0
     )
-    LIMIT ?2`).bind(query.toLowerCase(), limit + 1).all<LedgerRecord>()
+    LIMIT ?2`).bind(query.toLowerCase(), limit + 1, book).all<LedgerRecord>()
   return {
     records: results.slice(0, limit),
     truncated: results.length > limit,
   }
 }
 
-/** The newest invoices by invoice date; creation order breaks ties. */
-export async function latestInvoices(db: D1Database, limit: number): Promise<LedgerRecord[]> {
+/** The newest invoices of a book by invoice date; creation order breaks ties. */
+export async function latestInvoices(db: D1Database, book: Book, limit: number): Promise<LedgerRecord[]> {
   const { results } = await db.prepare(`SELECT ${RECORD_COLUMNS} FROM records
-    WHERE invoice_date IS NOT NULL ORDER BY invoice_date DESC, created_at DESC LIMIT ?1`).bind(limit).all<LedgerRecord>()
+    WHERE book = ?1 AND invoice_date IS NOT NULL ORDER BY invoice_date DESC, created_at DESC LIMIT ?2`).bind(book, limit).all<LedgerRecord>()
   return results
 }
 
-export interface StatsRow { supplierId: string, amount: number, count: number }
+export interface StatsRow { accountId: string, amount: number, count: number }
 
-/** Invoiced or paid totals per supplier over the months `from`–`to`, `YYYY-MM`. */
-export async function periodTotals(db: D1Database, metric: 'invoiced' | 'paid', from: string, to: string): Promise<StatsRow[]> {
+/** Invoiced or paid totals per account of a book over the months `from`–`to`, `YYYY-MM`. */
+export async function periodTotals(db: D1Database, book: Book, metric: 'invoiced' | 'paid', from: string, to: string): Promise<StatsRow[]> {
   const [amount, count] = metric === 'invoiced'
     ? ['invoiced', 'invoice_count']
     : ['paid', 'cheque_count']
-  const { results } = await db.prepare(`SELECT supplier_id AS supplierId, SUM(${amount}) AS amount, SUM(${count}) AS count
-    FROM supplier_months WHERE month >= ?1 AND month <= ?2
-    GROUP BY supplier_id HAVING SUM(${amount}) <> 0`).bind(from, to).all<StatsRow>()
+  const { results } = await db.prepare(`SELECT account_id AS accountId, SUM(${amount}) AS amount, SUM(${count}) AS count
+    FROM account_months WHERE book = ?1 AND month >= ?2 AND month <= ?3
+    GROUP BY account_id HAVING SUM(${amount}) <> 0`).bind(book, from, to).all<StatsRow>()
   return results
 }
 
-/** Every record in pages, in storage order; the first page also has every supplier. */
+/** Every record in pages, in storage order; the first page also has every account. */
 export async function exportPage(db: D1Database, after: number, limit: number): Promise<ExportPage> {
   const statements = [
     db.prepare(META_REVISION),
@@ -276,7 +291,7 @@ export async function exportPage(db: D1Database, after: number, limit: number): 
   ]
   if (after === 0) {
     statements.push(
-      db.prepare(`SELECT ${SUPPLIER_COLUMNS} FROM suppliers ORDER BY name COLLATE NOCASE`),
+      db.prepare(`SELECT ${ACCOUNT_COLUMNS} FROM accounts ORDER BY book, name COLLATE NOCASE`),
       db.prepare('SELECT COUNT(*) AS total FROM records'),
     )
   }
@@ -290,7 +305,7 @@ export async function exportPage(db: D1Database, after: number, limit: number): 
       : null,
   }
   if (after === 0) {
-    page.suppliers = results[2]!.results as Supplier[]
+    page.accounts = results[2]!.results as Account[]
     page.total = (results[3]!.results[0] as { total: number }).total
   }
   return page
@@ -305,86 +320,101 @@ interface Framed {
   result: WriteResult
 }
 
-async function framed(db: D1Database, supplierId: string, statements: D1PreparedStatement[], monthKeys: string[] | null): Promise<Framed> {
+/**
+ * Runs a write to one account. `book` is the account's book when the caller
+ * knows it; otherwise it is read from the account after the write.
+ */
+async function framed(db: D1Database, accountId: string, book: Book | null, statements: D1PreparedStatement[], monthKeys: string[] | null): Promise<Framed> {
+  const monthBook = '(coalesce(?1, (SELECT book FROM accounts WHERE id = ?2)))'
   const all = await db.batch<unknown>([
-    db.prepare(`SELECT (${META_REVISION}) AS meta, (SELECT revision FROM suppliers WHERE id = ?1) AS supplier`).bind(supplierId),
+    db.prepare(`SELECT (${META_REVISION}) AS meta, (SELECT revision FROM accounts WHERE id = ?1) AS account`).bind(accountId),
     ...statements,
-    db.prepare(`SELECT ${SUMMARY_COLUMNS} FROM suppliers WHERE id = ?1`).bind(supplierId),
+    db.prepare(`SELECT ${SUMMARY_COLUMNS} FROM accounts WHERE id = ?1`).bind(accountId),
     db.prepare(META_REVISION),
     monthKeys === null
-      ? db.prepare(`SELECT ${MONTH_COLUMNS} FROM months ORDER BY month`)
-      : db.prepare(`SELECT ${MONTH_COLUMNS} FROM months WHERE month IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(monthKeys)),
+      ? db.prepare(`SELECT ${MONTH_COLUMNS} FROM months WHERE book = ${monthBook} ORDER BY month`).bind(book, accountId)
+      : db.prepare(`SELECT ${MONTH_COLUMNS} FROM months WHERE book = ${monthBook} AND month IN (SELECT value FROM json_each(?3))`)
+          .bind(book, accountId, JSON.stringify(monthKeys)),
   ])
-  const before = all[0]!.results[0] as { meta: number, supplier: number | null }
+  const before = all[0]!.results[0] as { meta: number, account: number | null }
   const after = all.at(-2)!.results[0] as { revision: number }
+  const account = (all.at(-3)!.results[0] as AccountSummary | undefined) ?? null
   return {
     results: all.slice(1, -3),
     result: {
       revision: { before: before.meta, after: after.revision },
-      supplier: (all.at(-3)!.results[0] as SupplierSummary | undefined) ?? null,
-      supplierRevision: before.supplier,
-      months: { keys: monthKeys, rows: all.at(-1)!.results as MonthTotals[] },
+      account,
+      accountRevision: before.account,
+      months: { book: book ?? account?.book ?? null, keys: monthKeys, rows: all.at(-1)!.results as MonthTotals[] },
     },
   }
 }
 
 /** The answer to a retried write that already went through: the caller cannot follow it and reloads. */
-async function retried(db: D1Database, supplier: SupplierSummary | null, record?: LedgerRecord): Promise<WriteResult> {
+async function retried(db: D1Database, account: AccountSummary | null, record?: LedgerRecord): Promise<WriteResult> {
   const meta = await db.prepare(META_REVISION).first<{ revision: number }>()
   return {
     revision: { before: -1, after: meta!.revision },
-    supplier,
-    supplierRevision: null,
-    months: { keys: [], rows: [] },
+    account,
+    accountRevision: null,
+    months: { book: null, keys: [], rows: [] },
     record,
   }
 }
 
-async function summary(db: D1Database, id: string): Promise<SupplierSummary | null> {
-  return db.prepare(`SELECT ${SUMMARY_COLUMNS} FROM suppliers WHERE id = ?1`).bind(id).first<SupplierSummary>()
+async function summary(db: D1Database, id: string): Promise<AccountSummary | null> {
+  return db.prepare(`SELECT ${SUMMARY_COLUMNS} FROM accounts WHERE id = ?1`).bind(id).first<AccountSummary>()
 }
 
-export async function createSupplier(db: D1Database, input: { id: string, name: string }): Promise<WriteResult> {
+export async function createAccount(db: D1Database, input: { id: string, book: Book, name: string }): Promise<WriteResult> {
   const now = Date.now()
   try {
-    const { result } = await framed(db, input.id, [
-      db.prepare('INSERT INTO suppliers (id, name, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)').bind(input.id, input.name, now),
+    const { result } = await framed(db, input.id, input.book, [
+      db.prepare('INSERT INTO accounts (id, book, name, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)').bind(input.id, input.book, input.name, now),
     ], [])
     return result
   }
   catch (error) {
     if (!isUnique(error))
       throw error
-    // A retried request for a supplier that already went through.
+    // A retried request for an account that already went through.
     const existing = await summary(db, input.id)
-    if (existing && existing.name === input.name)
+    if (existing && existing.book === input.book && existing.name === input.name)
       return retried(db, existing)
-    throw new HttpError(409, `A supplier named "${input.name}" already exists.`)
+    if (existing)
+      throw new HttpError(409, 'An account with this id already exists.')
+    throw new HttpError(409, `A ${noun(input.book)} named "${input.name}" already exists.`)
   }
 }
 
-export async function renameSupplier(db: D1Database, id: string, name: string): Promise<WriteResult> {
+export async function renameAccount(db: D1Database, id: string, name: string): Promise<WriteResult> {
   let result: WriteResult
   try {
-    ({ result } = await framed(db, id, [
-      db.prepare('UPDATE suppliers SET name = ?1, updated_at = ?2 WHERE id = ?3').bind(name, Date.now(), id),
+    ({ result } = await framed(db, id, null, [
+      db.prepare('UPDATE accounts SET name = ?1, updated_at = ?2 WHERE id = ?3').bind(name, Date.now(), id),
     ], []))
   }
   catch (error) {
-    if (isUnique(error))
-      throw new HttpError(409, `A supplier named "${name}" already exists.`)
-    throw error
+    if (!isUnique(error))
+      throw error
+    const existing = await summary(db, id)
+    throw new HttpError(409, `A ${existing
+      ? noun(existing.book)
+      : 'account'} named "${name}" already exists.`)
   }
-  if (!result.supplier)
-    throw new HttpError(404, 'Supplier not found.')
+  if (!result.account)
+    throw new HttpError(404, 'Account not found.')
   return result
 }
 
-/** Records go in chunks first: one statement deleting a very large supplier would run past D1's limits. */
-export async function deleteSupplier(db: D1Database, id: string): Promise<WriteResult> {
-  // The delete trigger removes the records and takes the supplier out of the month totals.
-  const { result } = await framed(db, id, [
-    db.prepare('DELETE FROM suppliers WHERE id = ?1').bind(id),
+export async function deleteAccount(db: D1Database, id: string): Promise<WriteResult> {
+  const account = await db.prepare('SELECT book FROM accounts WHERE id = ?1').bind(id).first<{ book: Book }>()
+  // Already gone, perhaps by an earlier try of this same request.
+  if (!account)
+    return retried(db, null)
+  // The delete trigger removes the records and takes the account out of the month totals.
+  const { result } = await framed(db, id, account.book, [
+    db.prepare('DELETE FROM accounts WHERE id = ?1').bind(id),
   ], null)
   return result
 }
@@ -403,27 +433,39 @@ function recordMonths(record: { invoiceDate: string | null, chequeDate: string |
 export async function createRecord(db: D1Database, input: Omit<LedgerRecord, 'createdAt' | 'updatedAt'>): Promise<WriteResult> {
   const now = Date.now()
   const record: LedgerRecord = { ...input, createdAt: now, updatedAt: now }
-  // Only inserts when the supplier exists; ON CONFLICT makes a retried create harmless.
-  const { results, result } = await framed(db, record.supplierId, [
-    db.prepare(`INSERT INTO records (${RECORD_INSERT_COLUMNS})
-      SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11 WHERE EXISTS (SELECT 1 FROM suppliers WHERE id = ?2)
-      ON CONFLICT (id) DO NOTHING RETURNING ${RECORD_COLUMNS}`).bind(...recordValues(record)),
+  // Only inserts when the account exists, taking its book; ON CONFLICT makes a retried create harmless.
+  const { results, result } = await framed(db, record.accountId, null, [
+    db.prepare(`INSERT INTO records (${TABLE_COLUMNS.records})
+      SELECT ?1, ?2, book, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11 FROM accounts WHERE id = ?2
+      ON CONFLICT (id) DO NOTHING RETURNING ${RECORD_COLUMNS}`).bind(
+      record.id,
+      record.accountId,
+      record.invoiceDate,
+      record.invoiceNo,
+      record.invoiceAmount,
+      record.chequeDate,
+      record.chequeNo,
+      record.chequeAmount,
+      record.remark,
+      record.createdAt,
+      record.updatedAt,
+    ),
   ], recordMonths(record))
   const inserted = results[0]!.results[0] as LedgerRecord | undefined
   if (inserted)
     return { ...result, record: inserted }
-  if (!result.supplier)
-    throw new HttpError(404, 'Supplier not found.')
+  if (!result.account)
+    throw new HttpError(404, 'Account not found.')
   const existing = await db.prepare(`SELECT ${RECORD_COLUMNS} FROM records WHERE id = ?1`).bind(record.id).first<LedgerRecord>()
-  if (!existing || existing.supplierId !== record.supplierId)
+  if (!existing || existing.accountId !== record.accountId)
     throw new HttpError(409, 'A record with this id already exists.')
-  return retried(db, result.supplier, existing)
+  return retried(db, result.account, existing)
 }
 
-interface StoredDates { supplierId: string, invoiceDate: string | null, chequeDate: string | null }
+interface StoredDates { accountId: string, book: Book, invoiceDate: string | null, chequeDate: string | null }
 
 async function storedDates(db: D1Database, id: string): Promise<StoredDates | null> {
-  return db.prepare('SELECT supplier_id AS supplierId, invoice_date AS invoiceDate, cheque_date AS chequeDate FROM records WHERE id = ?1')
+  return db.prepare('SELECT account_id AS accountId, book, invoice_date AS invoiceDate, cheque_date AS chequeDate FROM records WHERE id = ?1')
     .bind(id)
     .first<StoredDates>()
 }
@@ -450,7 +492,7 @@ export async function updateRecord(db: D1Database, id: string, patch: Partial<Re
   ]
   const entries = Object.entries(patch) as [keyof RecordFields, unknown][]
   const assignments = entries.map(([key], index) => `${FIELD_COLUMNS[key]} = ?${index + 1}`)
-  const { results, result } = await framed(db, old.supplierId, [
+  const { results, result } = await framed(db, old.accountId, old.book, [
     db.prepare(`UPDATE records SET ${assignments.join(', ')}, updated_at = ?${entries.length + 1}
       WHERE id = ?${entries.length + 2} RETURNING ${RECORD_COLUMNS}`)
       .bind(...entries.map(([, value]) => value), Date.now(), id),
@@ -466,26 +508,10 @@ export async function deleteRecord(db: D1Database, id: string): Promise<WriteRes
   // Already gone, perhaps by an earlier try of this same request.
   if (!old)
     return retried(db, null)
-  const { result } = await framed(db, old.supplierId, [
+  const { result } = await framed(db, old.accountId, old.book, [
     db.prepare('DELETE FROM records WHERE id = ?1').bind(id),
   ], recordMonths(old))
   return result
-}
-
-function recordValues(r: LedgerRecord): (string | number | null)[] {
-  return [
-    r.id,
-    r.supplierId,
-    r.invoiceDate,
-    r.invoiceNo,
-    r.invoiceAmount,
-    r.chequeDate,
-    r.chequeNo,
-    r.chequeAmount,
-    r.remark,
-    r.createdAt,
-    r.updatedAt,
-  ]
 }
 
 function isUnique(error: unknown): boolean {
@@ -493,8 +519,10 @@ function isUnique(error: unknown): boolean {
 }
 
 // Import. The data goes into staging copies of the tables, built from the
-// live schema, in chunks small enough for D1's limits; commit then swaps the
-// copies in with one transaction, so a failed import changes nothing.
+// live schema, in chunks small enough for D1's limits. Commit then puts it in
+// with one transaction, so a failed import changes nothing: a full import
+// swaps the copies in for the live tables, and a single-book import replaces
+// that book's rows and leaves the other books alone.
 
 export interface SchemaRow { type: 'table' | 'index' | 'trigger', name: string, tbl_name: string, sql: string }
 
@@ -530,26 +558,34 @@ export function stagingSchema(schema: SchemaRow[]): string[] {
   return statements
 }
 
-export async function startImport(db: D1Database): Promise<string> {
+/** Starts an import that replaces `book`, or every book when it is null. */
+export async function startImport(db: D1Database, book: Book | null): Promise<string> {
   const id = crypto.randomUUID()
   const schema = await liveSchema(db)
   await db.batch([
     ...STAGED.map(table => db.prepare(`DROP TABLE IF EXISTS import_${table}`)),
     ...stagingSchema(schema).map(sql => db.prepare(sql)),
-    db.prepare('UPDATE meta SET import_id = ?1, import_seq = 0, import_token = NULL, import_mark = 0 WHERE id = 1').bind(id),
+    db.prepare('UPDATE meta SET import_id = ?1, import_book = ?2, import_seq = 0, import_token = NULL, import_mark = 0 WHERE id = 1').bind(id, book),
   ])
   return id
 }
 
-async function chunkState(db: D1Database, id: string, seq: number): Promise<'apply' | 'applied'> {
-  const meta = await db.prepare('SELECT import_id AS id, import_seq AS seq FROM meta WHERE id = 1').first<{ id: string | null, seq: number }>()
+interface ImportState { id: string | null, book: Book | null, seq: number }
+
+async function importState(db: D1Database, id: string): Promise<ImportState> {
+  const meta = await db.prepare('SELECT import_id AS id, import_book AS book, import_seq AS seq FROM meta WHERE id = 1').first<ImportState>()
   if (meta!.id !== id)
     throw new HttpError(409, 'This import is no longer running. Start it again.')
-  if (seq <= meta!.seq)
-    return 'applied'
-  if (seq !== meta!.seq + 1)
+  return meta!
+}
+
+async function chunkState(db: D1Database, id: string, seq: number): Promise<{ book: Book | null, apply: boolean }> {
+  const meta = await importState(db, id)
+  if (seq <= meta.seq)
+    return { book: meta.book, apply: false }
+  if (seq !== meta.seq + 1)
     throw new HttpError(409, 'A part of this import went missing. Start it again.')
-  return 'apply'
+  return { book: meta.book, apply: true }
 }
 
 /** True for the request that claimed the chunk; the claim token is bound as ?1. */
@@ -593,33 +629,37 @@ function jsonChunks(items: unknown[], maxBytes = 1_000_000): string[] {
   return chunks
 }
 
-export async function importSuppliers(db: D1Database, id: string, seq: number, suppliers: Supplier[]): Promise<void> {
-  if (await chunkState(db, id, seq) === 'applied')
+export async function importAccounts(db: D1Database, id: string, seq: number, accounts: Account[]): Promise<void> {
+  const state = await chunkState(db, id, seq)
+  if (!state.apply)
     return
   const ids = new Set<string>()
-  for (const supplier of suppliers) {
-    if (ids.has(supplier.id))
-      throw new HttpError(400, `Duplicate supplier id ${supplier.id}.`)
-    ids.add(supplier.id)
+  for (const account of accounts) {
+    if (ids.has(account.id))
+      throw new HttpError(400, `Duplicate account id ${account.id}.`)
+    if (state.book && account.book !== state.book)
+      throw new HttpError(400, `Account ${account.id} is not in the book being imported.`)
+    ids.add(account.id)
   }
   try {
-    await applyChunk(db, id, seq, token => jsonChunks(suppliers).map(json =>
-      db.prepare(`INSERT INTO import_suppliers (id, name, created_at, updated_at)
-        SELECT value ->> '$.id', value ->> '$.name', value ->> '$.createdAt', value ->> '$.updatedAt'
+    await applyChunk(db, id, seq, token => jsonChunks(accounts).map(json =>
+      db.prepare(`INSERT INTO import_accounts (id, book, name, created_at, updated_at)
+        SELECT value ->> '$.id', value ->> '$.book', value ->> '$.name', value ->> '$.createdAt', value ->> '$.updatedAt'
         FROM json_each(?2) WHERE ${CLAIMED}`).bind(token, json),
     ))
   }
   catch (error) {
-    if (error instanceof Error && error.message.includes('import_suppliers.name'))
-      throw new HttpError(400, 'Two suppliers in the file have the same name.')
+    if (error instanceof Error && error.message.includes('import_accounts.book, import_accounts.name'))
+      throw new HttpError(400, 'Two accounts in the same book have the same name.')
     if (isUnique(error))
-      throw new HttpError(400, 'Two suppliers in the file have the same id.')
+      throw new HttpError(400, 'Two accounts in the file have the same id.')
     throw error
   }
 }
 
 export async function importRecords(db: D1Database, id: string, seq: number, records: LedgerRecord[]): Promise<void> {
-  if (await chunkState(db, id, seq) === 'applied')
+  const state = await chunkState(db, id, seq)
+  if (!state.apply)
     return
   const ids = new Set<string>()
   for (const record of records) {
@@ -630,21 +670,23 @@ export async function importRecords(db: D1Database, id: string, seq: number, rec
   const chunks = jsonChunks(records)
   const checks = await db.batch<{ id: string }>(chunks.flatMap(json => [
     db.prepare(`SELECT value ->> '$.id' AS id FROM json_each(?1)
-      WHERE value ->> '$.supplierId' NOT IN (SELECT id FROM import_suppliers) LIMIT 1`).bind(json),
+      WHERE value ->> '$.accountId' NOT IN (SELECT id FROM import_accounts) LIMIT 1`).bind(json),
     db.prepare(`SELECT id FROM import_records WHERE id IN (SELECT value ->> '$.id' FROM json_each(?1)) LIMIT 1`).bind(json),
   ]))
   for (let i = 0; i < checks.length; i += 2) {
     const orphan = checks[i]!.results[0]
     if (orphan)
-      throw new HttpError(400, `Record ${orphan.id} belongs to an unknown supplier.`)
+      throw new HttpError(400, `Record ${orphan.id} belongs to an unknown account.`)
     const duplicate = checks[i + 1]!.results[0]
     if (duplicate)
       throw new HttpError(400, `Duplicate record id ${duplicate.id}.`)
   }
   await applyChunk(db, id, seq, token => [
-    ...chunks.map(json => db.prepare(`INSERT INTO import_records (${RECORD_INSERT_COLUMNS})
-      SELECT value ->> '$.id', value ->> '$.supplierId', value ->> '$.invoiceDate', value ->> '$.invoiceNo',
-        value ->> '$.invoiceAmount', value ->> '$.chequeDate', value ->> '$.chequeNo', value ->> '$.chequeAmount',
+    ...chunks.map(json => db.prepare(`INSERT INTO import_records (${TABLE_COLUMNS.records})
+      SELECT value ->> '$.id', value ->> '$.accountId',
+        (SELECT book FROM import_accounts WHERE id = value ->> '$.accountId'),
+        value ->> '$.invoiceDate', value ->> '$.invoiceNo', value ->> '$.invoiceAmount',
+        value ->> '$.chequeDate', value ->> '$.chequeNo', value ->> '$.chequeAmount',
         value ->> '$.remark', value ->> '$.createdAt', value ->> '$.updatedAt'
       FROM json_each(?2) WHERE ${CLAIMED}`).bind(token, json)),
     ...summaryStatements('import_', `rowid > (SELECT import_mark FROM meta WHERE id = 1) AND ${CLAIMED}`)
@@ -659,19 +701,19 @@ export async function importRecords(db: D1Database, id: string, seq: number, rec
 export function summaryStatements(prefix: string, filter: string): string[] {
   const records = `${prefix}records`
   const months = (date: string, amountOf: string, amount: string, count: string): string[] => [
-    `INSERT INTO ${prefix}supplier_months (supplier_id, month, ${amount}, ${count})
-      SELECT supplier_id, substr(${date}, 1, 7), SUM(${amountOf}), COUNT(*)
+    `INSERT INTO ${prefix}account_months (account_id, month, book, ${amount}, ${count})
+      SELECT account_id, substr(${date}, 1, 7), book, SUM(${amountOf}), COUNT(*)
+      FROM ${records} WHERE ${filter} AND ${date} IS NOT NULL GROUP BY 1, 2, 3
+      ON CONFLICT (account_id, month) DO UPDATE SET ${amount} = ${amount} + excluded.${amount}, ${count} = ${count} + excluded.${count}`,
+    `INSERT INTO ${prefix}months (book, month, ${amount}, ${count})
+      SELECT book, substr(${date}, 1, 7), SUM(${amountOf}), COUNT(*)
       FROM ${records} WHERE ${filter} AND ${date} IS NOT NULL GROUP BY 1, 2
-      ON CONFLICT (supplier_id, month) DO UPDATE SET ${amount} = ${amount} + excluded.${amount}, ${count} = ${count} + excluded.${count}`,
-    `INSERT INTO ${prefix}months (month, ${amount}, ${count})
-      SELECT substr(${date}, 1, 7), SUM(${amountOf}), COUNT(*)
-      FROM ${records} WHERE ${filter} AND ${date} IS NOT NULL GROUP BY 1
-      ON CONFLICT (month) DO UPDATE SET ${amount} = ${amount} + excluded.${amount}, ${count} = ${count} + excluded.${count}`,
+      ON CONFLICT (book, month) DO UPDATE SET ${amount} = ${amount} + excluded.${amount}, ${count} = ${count} + excluded.${count}`,
   ]
   return [
     ...months('invoice_date', 'invoice_amount', 'invoiced', 'invoice_count'),
     ...months('cheque_date', 'cheque_amount', 'paid', 'cheque_count'),
-    `UPDATE ${prefix}suppliers SET
+    `UPDATE ${prefix}accounts SET
       record_count = record_count + c.add_records,
       invoiced = invoiced + c.add_invoiced,
       invoice_count = invoice_count + c.add_invoices,
@@ -682,7 +724,7 @@ export function summaryStatements(prefix: string, filter: string): string[] {
       oldest_pending = CASE WHEN c.oldest IS NOT NULL AND (oldest_pending IS NULL OR c.oldest < oldest_pending)
         THEN c.oldest ELSE oldest_pending END
     FROM (
-      SELECT supplier_id,
+      SELECT account_id,
         COUNT(*) AS add_records,
         SUM(CASE WHEN invoice_date IS NULL THEN 0 ELSE invoice_amount END) AS add_invoiced,
         COUNT(invoice_date) AS add_invoices,
@@ -691,31 +733,54 @@ export function summaryStatements(prefix: string, filter: string): string[] {
         SUM(${PENDING}) AS add_pending,
         SUM(CASE WHEN ${PENDING} THEN invoice_amount ELSE 0 END) AS add_pending_amount,
         MIN(CASE WHEN ${PENDING} THEN invoice_date END) AS oldest
-      FROM ${records} WHERE ${filter} GROUP BY supplier_id
+      FROM ${records} WHERE ${filter} GROUP BY account_id
     ) AS c
-    WHERE ${prefix}suppliers.id = c.supplier_id`,
+    WHERE ${prefix}accounts.id = c.account_id`,
   ]
 }
 
-export async function commitImport(db: D1Database, id: string, expected: { suppliers: number, records: number }): Promise<void> {
-  const meta = await db.prepare('SELECT import_id AS id FROM meta WHERE id = 1').first<{ id: string | null }>()
-  if (meta!.id !== id)
-    throw new HttpError(409, 'This import is no longer running. Start it again.')
-  const counts = await db.prepare(`SELECT (SELECT COUNT(*) FROM import_suppliers) AS suppliers,
+export async function commitImport(db: D1Database, id: string, expected: { accounts: number, records: number }): Promise<void> {
+  const { book } = await importState(db, id)
+  const counts = await db.prepare(`SELECT (SELECT COUNT(*) FROM import_accounts) AS accounts,
     (SELECT COUNT(*) FROM import_records) AS records,
-    (SELECT coalesce(SUM(record_count), 0) FROM import_suppliers) AS counted`).first<{ suppliers: number, records: number, counted: number }>()
-  if (counts!.suppliers !== expected.suppliers || counts!.records !== expected.records || counts!.counted !== counts!.records)
+    (SELECT coalesce(SUM(record_count), 0) FROM import_accounts) AS counted`).first<{ accounts: number, records: number, counted: number }>()
+  if (counts!.accounts !== expected.accounts || counts!.records !== expected.records || counts!.counted !== counts!.records)
     throw new HttpError(400, 'The import is incomplete; nothing was changed. Start it again.')
-  // Dropping the live tables drops their triggers; they are put back from their stored definitions.
-  const triggers = (await liveSchema(db)).filter(row => row.type === 'trigger')
-  await db.batch([
-    ...STAGED.map(table => db.prepare(`DROP TABLE ${table}`)),
-    ...STAGED.map(table => db.prepare(`ALTER TABLE import_${table} RENAME TO ${table}`)),
-    ...triggers.map(row => db.prepare(row.sql)),
+  const finish = [
     db.prepare(`UPDATE meta SET revision = max(revision + 1, CAST(unixepoch('subsec') * 1000 AS INTEGER)),
-      import_id = NULL, import_seq = 0, import_token = NULL, import_mark = 0 WHERE id = 1`),
-    db.prepare(`UPDATE suppliers SET revision = (${META_REVISION})`),
-  ])
+      import_id = NULL, import_book = NULL, import_seq = 0, import_token = NULL, import_mark = 0 WHERE id = 1`),
+  ]
+  if (book === null) {
+    // Dropping the live tables drops their triggers; they are put back from their stored definitions.
+    const triggers = (await liveSchema(db)).filter(row => row.type === 'trigger')
+    await db.batch([
+      ...STAGED.map(table => db.prepare(`DROP TABLE ${table}`)),
+      ...STAGED.map(table => db.prepare(`ALTER TABLE import_${table} RENAME TO ${table}`)),
+      ...triggers.map(row => db.prepare(row.sql)),
+      ...finish,
+      db.prepare(`UPDATE accounts SET revision = (${META_REVISION})`),
+    ])
+    return
+  }
+  try {
+    await db.batch([
+      // The delete trigger takes each account's records and totals with it.
+      db.prepare('DELETE FROM accounts WHERE book = ?1').bind(book),
+      db.prepare('DELETE FROM records WHERE book = ?1').bind(book),
+      db.prepare('DELETE FROM months WHERE book = ?1').bind(book),
+      // Records go in before their accounts, so their insert trigger leaves the
+      // totals alone: the staged totals come in whole after them.
+      ...STAGED.map(table => db.prepare(`INSERT INTO ${table} (${TABLE_COLUMNS[table]}) SELECT ${TABLE_COLUMNS[table]} FROM import_${table}`)),
+      ...STAGED.map(table => db.prepare(`DROP TABLE import_${table}`)),
+      ...finish,
+      db.prepare(`UPDATE accounts SET revision = (${META_REVISION}) WHERE book = ?1`).bind(book),
+    ])
+  }
+  catch (error) {
+    if (isUnique(error))
+      throw new HttpError(409, 'Some accounts or records in the file have the same ids as ones in another book; nothing was changed.')
+    throw error
+  }
 }
 
 export async function abortImport(db: D1Database, id: string): Promise<void> {
@@ -724,6 +789,6 @@ export async function abortImport(db: D1Database, id: string): Promise<void> {
     return
   await db.batch([
     ...STAGED.map(table => db.prepare(`DROP TABLE IF EXISTS import_${table}`)),
-    db.prepare('UPDATE meta SET import_id = NULL, import_seq = 0, import_token = NULL, import_mark = 0 WHERE id = 1'),
+    db.prepare('UPDATE meta SET import_id = NULL, import_book = NULL, import_seq = 0, import_token = NULL, import_mark = 0 WHERE id = 1'),
   ])
 }

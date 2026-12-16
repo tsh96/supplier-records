@@ -1,4 +1,5 @@
-import type { LedgerPage, LedgerRecord, Snapshot, Supplier, SuppliersResponse, WriteResult } from '../../shared/types.ts'
+import type { Book } from '../../shared/books.ts'
+import type { Account, AccountsResponse, LedgerPage, LedgerRecord, Snapshot, WriteResult } from '../../shared/types.ts'
 import { env } from 'cloudflare:test'
 import { exports } from 'cloudflare:workers'
 import { describe, expect, it } from 'vitest'
@@ -34,34 +35,37 @@ async function body<T>(response: Response): Promise<T> {
 
 /** Everything stored, read back through the paged export. */
 async function snapshot(): Promise<Snapshot> {
-  const suppliers: Supplier[] = []
+  const accounts: Account[] = []
   const records: LedgerRecord[] = []
   let after = 0
   for (;;) {
-    const page = await body<{ suppliers?: Supplier[], records: LedgerRecord[], next: number | null }>(await call(`/export?after=${after}`))
-    suppliers.push(...page.suppliers ?? [])
+    const page = await body<{ accounts?: Account[], records: LedgerRecord[], next: number | null }>(await call(`/export?after=${after}`))
+    accounts.push(...page.accounts ?? [])
     records.push(...page.records)
     if (page.next === null)
       break
     after = page.next
   }
-  return { suppliers, records }
+  return { accounts, records }
 }
 
-async function listed(): Promise<Extract<SuppliersResponse, { suppliers: unknown }>> {
-  return body(await call('/suppliers'))
+async function listed(): Promise<Extract<AccountsResponse, { accounts: unknown }>> {
+  return body(await call('/accounts'))
 }
 
-/** Runs the whole chunked import of a snapshot. */
-async function importAll(data: Snapshot, chunk = 2): Promise<Response> {
-  const { id } = await body<{ id: string }>(await call('/import', { method: 'POST' }))
+/** Runs the whole chunked import of a snapshot, replacing `book` or, by default, every book. */
+async function importAll(data: Snapshot, chunk = 2, book: Book | null = null): Promise<Response> {
+  const { id } = await body<{ id: string }>(await call('/import', {
+    method: 'POST',
+    json: { book },
+  }))
   let seq = 0
-  for (let i = 0; i < data.suppliers.length; i += chunk) {
-    const response = await call(`/import/${id}/suppliers`, {
+  for (let i = 0; i < data.accounts.length; i += chunk) {
+    const response = await call(`/import/${id}/accounts`, {
       method: 'POST',
       json: {
         seq: ++seq,
-        suppliers: data.suppliers.slice(i, i + chunk),
+        accounts: data.accounts.slice(i, i + chunk),
       },
     })
     if (!response.ok)
@@ -80,13 +84,13 @@ async function importAll(data: Snapshot, chunk = 2): Promise<Response> {
   }
   return call(`/import/${id}/commit`, {
     method: 'POST',
-    json: { suppliers: data.suppliers.length, records: data.records.length },
+    json: { accounts: data.accounts.length, records: data.records.length },
   })
 }
 
 describe('auth', () => {
   it('rejects requests without credentials', async () => {
-    const response = await call('/suppliers', { auth: false })
+    const response = await call('/accounts', { auth: false })
     expect(response.status).toBe(401)
   })
 
@@ -110,7 +114,7 @@ describe('auth', () => {
     const cookie = login.headers.get('set-cookie')!
     expect(cookie).toMatch(/^__Host-sr_session=\d+\.[\w-]+; Path=\/; Max-Age=\d+; HttpOnly; SameSite=Strict; Secure$/)
 
-    const data = await call('/suppliers', {
+    const data = await call('/accounts', {
       auth: false,
       headers: { cookie: cookie.split(';')[0]! },
     })
@@ -119,7 +123,7 @@ describe('auth', () => {
 
   it('rejects a tampered session cookie', async () => {
     const forged = `__Host-sr_session=${Math.floor(Date.now() / 1000) + 3600}.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA`
-    const response = await call('/suppliers', {
+    const response = await call('/accounts', {
       auth: false,
       headers: { cookie: forged },
     })
@@ -127,7 +131,7 @@ describe('auth', () => {
   })
 
   it('refuses cross-origin writes', async () => {
-    const response = await call('/suppliers', {
+    const response = await call('/accounts', {
       method: 'POST',
       json: { id: 'x1', name: 'Evil' },
       headers: { origin: 'https://evil.example' },
@@ -136,37 +140,40 @@ describe('auth', () => {
   })
 })
 
-describe('suppliers and records', () => {
+describe('accounts and records', () => {
   it('creates, edits and deletes, returning what changed', async () => {
-    const created = await call('/suppliers', {
+    const created = await call('/accounts', {
       method: 'POST',
-      json: { id: 'sup-1', name: 'Acme Hardware' },
+      json: { id: 'sup-1', book: 'supplier', name: 'Acme Hardware' },
     })
     expect(created.status).toBe(201)
     const first = await body<WriteResult>(created)
-    expect(first.supplier).toMatchObject({
+    expect(first.account).toMatchObject({
       id: 'sup-1',
+      book: 'supplier',
       name: 'Acme Hardware',
       recordCount: 0,
       pendingCount: 0,
     })
 
     // A retried create is harmless but cannot be followed; a different id with the same name (any case) is a conflict.
-    const retry = await body<WriteResult>(await call('/suppliers', {
+    const retry = await body<WriteResult>(await call('/accounts', {
       method: 'POST',
-      json: { id: 'sup-1', name: 'Acme Hardware' },
+      json: { id: 'sup-1', book: 'supplier', name: 'Acme Hardware' },
     }))
     expect(retry.revision.before).toBe(-1)
-    expect((await call('/suppliers', {
+    const taken = await call('/accounts', {
       method: 'POST',
-      json: { id: 'sup-2', name: 'acme hardware' },
-    })).status).toBe(409)
+      json: { id: 'sup-2', book: 'supplier', name: 'acme hardware' },
+    })
+    expect(taken.status).toBe(409)
+    expect(((await taken.json()) as { error: string }).error).toBe('A supplier named "acme hardware" already exists.')
 
     const record = await call('/records', {
       method: 'POST',
       json: {
         id: 'rec-1',
-        supplierId: 'sup-1',
+        accountId: 'sup-1',
         invoiceDate: '2026-03-05',
         invoiceNo: 'INV-001',
         invoiceAmount: 123456,
@@ -181,8 +188,8 @@ describe('suppliers and records', () => {
       remark: '',
     })
     expect(added.revision.before).toBe(first.revision.after)
-    expect(added.supplierRevision).toBe(first.supplier!.revision)
-    expect(added.supplier).toMatchObject({
+    expect(added.accountRevision).toBe(first.account!.revision)
+    expect(added.account).toMatchObject({
       recordCount: 1,
       pendingCount: 1,
       pendingAmount: 123456,
@@ -190,9 +197,11 @@ describe('suppliers and records', () => {
       invoiced: 123456,
     })
     expect(added.months).toEqual({
+      book: 'supplier',
       keys: ['2026-03'],
       rows: [
         {
+          book: 'supplier',
           month: '2026-03',
           invoiced: 123456,
           invoiceCount: 1,
@@ -207,7 +216,7 @@ describe('suppliers and records', () => {
       json: { chequeDate: '2026-04-01', chequeNo: 'CHQ-9', chequeAmount: 123456 },
     }))
     expect(patched.record).toMatchObject({ invoiceNo: 'INV-001', chequeDate: '2026-04-01', chequeAmount: 123456 })
-    expect(patched.supplier).toMatchObject({
+    expect(patched.account).toMatchObject({
       pendingCount: 0,
       pendingAmount: 0,
       oldestPending: null,
@@ -216,25 +225,26 @@ describe('suppliers and records', () => {
     })
     expect(patched.months.keys).toEqual(['2026-03', '2026-04'])
 
-    const renamed = await body<WriteResult>(await call('/suppliers/sup-1', {
+    const renamed = await body<WriteResult>(await call('/accounts/sup-1', {
       method: 'PATCH',
       json: { name: 'Acme Hardware Sdn Bhd' },
     }))
-    expect(renamed.supplier!.name).toBe('Acme Hardware Sdn Bhd')
+    expect(renamed.account!.name).toBe('Acme Hardware Sdn Bhd')
 
     const list = await listed()
-    expect(list.suppliers.map(s => s.name)).toEqual(['Acme Hardware Sdn Bhd'])
+    expect(list.accounts.map(a => a.name)).toEqual(['Acme Hardware Sdn Bhd'])
     expect(list.months.map(m => m.month)).toEqual(['2026-03', '2026-04'])
-    expect(await body(await call(`/suppliers?rev=${list.revision}`))).toEqual({ revision: list.revision, unchanged: true })
+    expect(await body(await call(`/accounts?rev=${list.revision}`))).toEqual({ revision: list.revision, unchanged: true })
 
-    const ledger = await body<LedgerPage>(await call('/suppliers/sup-1/records?year=2026'))
+    const ledger = await body<LedgerPage>(await call('/accounts/sup-1/records?year=2026'))
     expect(ledger.records.map(r => r.id)).toEqual(['rec-1'])
     expect(ledger.years).toEqual([2026])
-    expect(ledger.revision).toBe(renamed.supplier!.revision)
+    expect(ledger.revision).toBe(renamed.account!.revision)
 
     const removed = await body<WriteResult>(await call('/records/rec-1', { method: 'DELETE' }))
-    expect(removed.supplier).toMatchObject({ recordCount: 0, invoiced: 0, paid: 0 })
+    expect(removed.account).toMatchObject({ recordCount: 0, invoiced: 0, paid: 0 })
     expect(removed.months).toEqual({
+      book: 'supplier',
       keys: ['2026-03', '2026-04'],
       rows: [],
     })
@@ -245,54 +255,105 @@ describe('suppliers and records', () => {
 
     await call('/records', {
       method: 'POST',
-      json: { id: 'rec-2', supplierId: 'sup-1' },
+      json: { id: 'rec-2', accountId: 'sup-1' },
     })
-    const gone = await body<WriteResult>(await call('/suppliers/sup-1', { method: 'DELETE' }))
-    expect(gone.supplier).toBeNull()
+    const gone = await body<WriteResult>(await call('/accounts/sup-1', { method: 'DELETE' }))
+    expect(gone.account).toBeNull()
+    expect(gone.months).toEqual({ book: 'supplier', keys: null, rows: [] })
     const data = await snapshot()
-    expect(data.suppliers).toHaveLength(0)
+    expect(data.accounts).toHaveLength(0)
     expect(data.records).toHaveLength(0)
-    expect((await call('/suppliers/sup-1/records')).status).toBe(404)
+    expect((await call('/accounts/sup-1/records')).status).toBe(404)
+    // Deleting again is a retry that already went through.
+    expect((await body<WriteResult>(await call('/accounts/sup-1', { method: 'DELETE' }))).revision.before).toBe(-1)
+  })
+
+  it('keeps names apart per book', async () => {
+    for (const [id, book] of [
+      ['n-s', 'supplier'],
+      ['n-c', 'customer'],
+      ['n-g', 'government'],
+    ] as const) {
+      const response = await call('/accounts', {
+        method: 'POST',
+        json: { id, book, name: 'Same Name' },
+      })
+      expect(response.status).toBe(201)
+    }
+    const taken = await call('/accounts', {
+      method: 'POST',
+      json: { id: 'n-c2', book: 'customer', name: 'SAME NAME' },
+    })
+    expect(taken.status).toBe(409)
+    expect(((await taken.json()) as { error: string }).error).toBe('A customer named "SAME NAME" already exists.')
+    expect((await call('/accounts/n-g', {
+      method: 'PATCH',
+      json: { name: 'same name' },
+    })).status).toBe(200)
+
+    const list = await listed()
+    expect(list.accounts.filter(a => a.id.startsWith('n-')).map(a => [a.book, a.name])).toEqual([
+      ['customer', 'Same Name'],
+      ['government', 'same name'],
+      ['supplier', 'Same Name'],
+    ])
+    await Promise.all(['n-s', 'n-c', 'n-g'].map(id => call(`/accounts/${id}`, { method: 'DELETE' })))
   })
 
   it('validates input', async () => {
-    await call('/suppliers', {
+    await call('/accounts', {
       method: 'POST',
-      json: { id: 'sup-v', name: 'Validator' },
+      json: { id: 'sup-v', book: 'supplier', name: 'Validator' },
     })
+    const noBook = await call('/accounts', {
+      method: 'POST',
+      json: { id: 'sup-nb', name: 'No book' },
+    })
+    expect(noBook.status).toBe(400)
+    expect((await call('/accounts', {
+      method: 'POST',
+      json: { id: 'sup-nb', book: 'vendor', name: 'Wrong book' },
+    })).status).toBe(400)
     const badDate = await call('/records', {
       method: 'POST',
-      json: { id: 'rec-v', supplierId: 'sup-v', invoiceDate: '2026-02-30' },
+      json: { id: 'rec-v', accountId: 'sup-v', invoiceDate: '2026-02-30' },
     })
     expect(badDate.status).toBe(400)
     expect(((await badDate.json()) as { error: string }).error).toContain('invoiceDate')
 
     const fraction = await call('/records', {
       method: 'POST',
-      json: { id: 'rec-v', supplierId: 'sup-v', invoiceAmount: 12.5 },
+      json: { id: 'rec-v', accountId: 'sup-v', invoiceAmount: 12.5 },
     })
     expect(fraction.status).toBe(400)
 
     const orphan = await call('/records', {
       method: 'POST',
-      json: { id: 'rec-o', supplierId: 'missing' },
+      json: { id: 'rec-o', accountId: 'missing' },
     })
     expect(orphan.status).toBe(404)
     expect((await snapshot()).records).toHaveLength(0)
 
-    const empty = await call('/suppliers', {
+    const empty = await call('/accounts', {
       method: 'POST',
-      json: { id: 'sup-e', name: '   ' },
+      json: { id: 'sup-e', book: 'supplier', name: '   ' },
     })
     expect(empty.status).toBe(400)
 
-    expect((await call('/suppliers/sup-v/records?year=26')).status).toBe(400)
-    expect((await call('/suppliers/sup-v/records?from=2026-13-01')).status).toBe(400)
-    expect((await call('/suppliers/sup-v/records?cursor=nope')).status).toBe(400)
-    expect((await call('/stats?metric=invoiced&from=2026&to=2026-12')).status).toBe(400)
-    expect((await call('/pending?suppliers=nope')).status).toBe(400)
+    expect((await call('/accounts/sup-v/records?year=26')).status).toBe(400)
+    expect((await call('/accounts/sup-v/records?from=2026-13-01')).status).toBe(400)
+    expect((await call('/accounts/sup-v/records?cursor=nope')).status).toBe(400)
+    expect((await call('/stats?book=supplier&metric=invoiced&from=2026&to=2026-12')).status).toBe(400)
+    expect((await call('/stats?metric=invoiced&from=2026-01&to=2026-12')).status).toBe(400)
+    expect((await call('/latest')).status).toBe(400)
+    expect((await call('/pending?q=x')).status).toBe(400)
+    expect((await call('/pending?accounts=nope')).status).toBe(400)
+    expect((await call('/import', {
+      method: 'POST',
+      json: { book: 'vendor' },
+    })).status).toBe(400)
 
-    const notJson = await exports.default.fetch(new Request(`${ORIGIN}/api/suppliers`, {
+    const notJson = await exports.default.fetch(new Request(`${ORIGIN}/api/accounts`, {
       method: 'POST',
       headers: { 'authorization': `Bearer ${TOKEN}`, 'content-type': 'text/plain' },
       body: 'name=x',
@@ -303,15 +364,16 @@ describe('suppliers and records', () => {
 
 describe('import', () => {
   const now = Date.now()
-  const supplier = (id: string, name: string): Supplier => ({
+  const account = (id: string, name: string, book: Book = 'supplier'): Account => ({
     id,
+    book,
     name,
     createdAt: now,
     updatedAt: now,
   })
-  const record = (id: string, supplierId: string, extra: Partial<LedgerRecord> = {}): LedgerRecord => ({
+  const record = (id: string, accountId: string, extra: Partial<LedgerRecord> = {}): LedgerRecord => ({
     id,
-    supplierId,
+    accountId,
     invoiceDate: '2025-12-01',
     invoiceNo: id,
     invoiceAmount: 1000,
@@ -324,10 +386,10 @@ describe('import', () => {
     ...extra,
   })
   const file: Snapshot = {
-    suppliers: [
-      supplier('a', 'Alpha'),
-      supplier('b', 'Beta'),
-      supplier('c', 'Gamma'),
+    accounts: [
+      account('a', 'Alpha'),
+      account('b', 'Beta'),
+      account('c', 'Gamma'),
     ],
     records: [
       record('r1', 'a'),
@@ -346,21 +408,21 @@ describe('import', () => {
   }
 
   it('replaces all data in one go, with totals', async () => {
-    await call('/suppliers', {
+    await call('/accounts', {
       method: 'POST',
-      json: { id: 'old', name: 'Old Supplier' },
+      json: { id: 'old', book: 'customer', name: 'Old Customer' },
     })
     const original = await schema()
     const response = await importAll(file)
     expect(response.status).toBe(200)
-    expect(await response.json()).toEqual({ suppliers: 3, records: 5 })
+    expect(await response.json()).toEqual({ accounts: 3, records: 5 })
 
     const data = await snapshot()
-    expect(data.suppliers.map(s => s.name)).toEqual(['Alpha', 'Beta', 'Gamma'])
+    expect(data.accounts.map(a => a.name)).toEqual(['Alpha', 'Beta', 'Gamma'])
     expect(data.records.map(r => r.id).sort()).toEqual(['r1', 'r2', 'r3', 'r4', 'r5'])
 
     const list = await listed()
-    expect(list.suppliers.map(s => [
+    expect(list.accounts.map(s => [
       s.id,
       s.recordCount,
       s.pendingCount,
@@ -381,9 +443,10 @@ describe('import', () => {
       ['b', 2, 1, 1000, '2025-11-30', 1000, 0],
       ['c', 1, 1, 700, '2026-02-01', 700, 0],
     ])
-    expect(new Set(list.suppliers.map(s => s.revision))).toEqual(new Set([list.revision]))
+    expect(new Set(list.accounts.map(a => a.revision))).toEqual(new Set([list.revision]))
     expect(list.months).toEqual([
       {
+        book: 'supplier',
         month: '2025-11',
         invoiced: 1000,
         invoiceCount: 1,
@@ -391,6 +454,7 @@ describe('import', () => {
         chequeCount: 0,
       },
       {
+        book: 'supplier',
         month: '2025-12',
         invoiced: 2000,
         invoiceCount: 2,
@@ -398,6 +462,7 @@ describe('import', () => {
         chequeCount: 0,
       },
       {
+        book: 'supplier',
         month: '2026-01',
         invoiced: 0,
         invoiceCount: 0,
@@ -405,6 +470,7 @@ describe('import', () => {
         chequeCount: 1,
       },
       {
+        book: 'supplier',
         month: '2026-02',
         invoiced: 700,
         invoiceCount: 1,
@@ -419,12 +485,12 @@ describe('import', () => {
       method: 'PATCH',
       json: { chequeDate: '2026-02-03', chequeAmount: 700 },
     }))
-    expect(edit.supplier).toMatchObject({ pendingCount: 0, paid: 700, oldestPending: null })
+    expect(edit.account).toMatchObject({ pendingCount: 0, paid: 700, oldestPending: null })
 
     // A second import swaps the other way round.
     expect((await importAll({
-      suppliers: [
-        supplier('z', 'Zed'),
+      accounts: [
+        account('z', 'Zed'),
       ],
       records: [],
     })).status).toBe(200)
@@ -433,10 +499,10 @@ describe('import', () => {
   })
 
   it('applies a retried chunk once', async () => {
-    const { id } = await body<{ id: string }>(await call('/import', { method: 'POST' }))
-    const suppliers = { seq: 1, suppliers: file.suppliers }
-    expect((await call(`/import/${id}/suppliers`, { method: 'POST', json: suppliers })).status).toBe(204)
-    expect((await call(`/import/${id}/suppliers`, { method: 'POST', json: suppliers })).status).toBe(204)
+    const { id } = await body<{ id: string }>(await call('/import', { method: 'POST', json: {} }))
+    const accounts = { seq: 1, accounts: file.accounts }
+    expect((await call(`/import/${id}/accounts`, { method: 'POST', json: accounts })).status).toBe(204)
+    expect((await call(`/import/${id}/accounts`, { method: 'POST', json: accounts })).status).toBe(204)
     const records = { seq: 2, records: file.records }
     expect((await call(`/import/${id}/records`, { method: 'POST', json: records })).status).toBe(204)
     expect((await call(`/import/${id}/records`, { method: 'POST', json: records })).status).toBe(204)
@@ -452,7 +518,7 @@ describe('import', () => {
     })).status).toBe(409)
     const commit = await call(`/import/${id}/commit`, {
       method: 'POST',
-      json: { suppliers: 3, records: 5 },
+      json: { accounts: 3, records: 5 },
     })
     expect(commit.status).toBe(200)
     expect((await snapshot()).records).toHaveLength(5)
@@ -471,28 +537,40 @@ describe('import', () => {
   it('rejects inconsistent files and keeps existing data', async () => {
     const before = await snapshot()
     const orphan = await importAll({
-      suppliers: [
-        supplier('a', 'Alpha'),
+      accounts: [
+        account('a', 'Alpha'),
       ],
       records: [
         record('r9', 'nope'),
       ],
     })
     expect(orphan.status).toBe(400)
-    expect(((await orphan.json()) as { error: string }).error).toBe('Record r9 belongs to an unknown supplier.')
+    expect(((await orphan.json()) as { error: string }).error).toBe('Record r9 belongs to an unknown account.')
 
     const sameName = await importAll({
-      suppliers: [
-        supplier('a', 'Alpha'),
-        supplier('b', 'ALPHA'),
+      accounts: [
+        account('a', 'Alpha'),
+        account('b', 'ALPHA'),
       ],
       records: [],
     })
     expect(sameName.status).toBe(400)
+    expect(((await sameName.json()) as { error: string }).error).toBe('Two accounts in the same book have the same name.')
+    // The same name in two books is fine.
+    const twoBooks = await importAll({
+      accounts: [
+        account('a', 'Alpha'),
+        account('b', 'ALPHA', 'customer'),
+      ],
+      records: [],
+    }, 2, null)
+    expect(twoBooks.status).toBe(200)
+    const restored = await importAll(before)
+    expect(restored.status).toBe(200)
 
     const duplicate = await importAll({
-      suppliers: [
-        supplier('a', 'Alpha'),
+      accounts: [
+        account('a', 'Alpha'),
       ],
       records: [
         record('r1', 'a'),
@@ -504,44 +582,164 @@ describe('import', () => {
     expect(((await duplicate.json()) as { error: string }).error).toBe('Duplicate record id r1.')
 
     // Committing with chunks missing changes nothing.
-    const { id } = await body<{ id: string }>(await call('/import', { method: 'POST' }))
-    await call(`/import/${id}/suppliers`, {
+    const { id } = await body<{ id: string }>(await call('/import', { method: 'POST', json: {} }))
+    await call(`/import/${id}/accounts`, {
       method: 'POST',
       json: {
         seq: 1,
-        suppliers: [
-          supplier('a', 'Alpha'),
+        accounts: [
+          account('a', 'Alpha'),
         ],
       },
     })
     expect((await call(`/import/${id}/commit`, {
       method: 'POST',
-      json: { suppliers: 1, records: 2 },
+      json: { accounts: 1, records: 2 },
     })).status).toBe(400)
     expect((await call(`/import/${id}`, { method: 'DELETE' })).status).toBe(204)
     expect((await call(`/import/${id}/commit`, {
       method: 'POST',
-      json: { suppliers: 1, records: 0 },
+      json: { accounts: 1, records: 0 },
     })).status).toBe(409)
 
     expect(await snapshot()).toEqual(before)
   })
+
+  it('replaces one book and leaves the others alone', async () => {
+    expect((await importAll({
+      accounts: [
+        account('s1', 'Supplier One'),
+        account('c1', 'Customer One', 'customer'),
+        account('g1', 'Office', 'government'),
+      ],
+      records: [
+        record('rs1', 's1', { invoiceDate: '2026-01-05', invoiceAmount: 100 }),
+        record('rc1', 'c1', { invoiceDate: '2026-01-06', invoiceAmount: 200 }),
+        record('rg1', 'g1', { invoiceDate: '2026-01-07', invoiceAmount: 300 }),
+      ],
+    })).status).toBe(200)
+    // An edit to another book while the file is being staged must survive the commit.
+    const { id } = await body<{ id: string }>(await call('/import', {
+      method: 'POST',
+      json: { book: 'customer' },
+    }))
+    const wrongBook = await call(`/import/${id}/accounts`, {
+      method: 'POST',
+      json: {
+        seq: 1,
+        accounts: [
+          account('c9', 'Elsewhere', 'supplier'),
+        ],
+      },
+    })
+    expect(wrongBook.status).toBe(400)
+    expect((await call(`/import/${id}/accounts`, {
+      method: 'POST',
+      json: {
+        seq: 1,
+        accounts: [
+          account('c2', 'Customer Two', 'customer'),
+          account('c3', 'Customer One', 'customer'),
+        ],
+      },
+    })).status).toBe(204)
+    expect((await call(`/import/${id}/records`, {
+      method: 'POST',
+      json: {
+        seq: 2,
+        records: [
+          record('rc2', 'c2', { invoiceDate: '2026-02-01', invoiceAmount: 50 }),
+          record('rc3', 'c3', {
+            invoiceDate: null,
+            invoiceAmount: 70,
+            chequeDate: '2026-03-01',
+            chequeAmount: 70,
+          }),
+          record('rc4', 'c3', { invoiceDate: '2026-01-06', invoiceAmount: 30 }),
+        ],
+      },
+    })).status).toBe(204)
+    await call('/records/rs1', {
+      method: 'PATCH',
+      json: { remark: 'edited meanwhile' },
+    })
+    const commit = await call(`/import/${id}/commit`, {
+      method: 'POST',
+      json: { accounts: 2, records: 3 },
+    })
+    expect(commit.status).toBe(200)
+
+    const list = await listed()
+    expect(list.accounts.map(a => [
+      a.id,
+      a.book,
+      a.recordCount,
+      a.pendingCount,
+      a.invoiced,
+      a.paid,
+    ])).toEqual([
+      // rc3 has no invoice date, so only rc4 counts as invoiced.
+      ['c3', 'customer', 2, 1, 30, 70],
+      ['c2', 'customer', 1, 1, 50, 0],
+      ['g1', 'government', 1, 1, 300, 0],
+      ['s1', 'supplier', 1, 1, 100, 0],
+    ])
+    expect(new Set(list.accounts.filter(a => a.book === 'customer').map(a => a.revision))).toEqual(new Set([list.revision]))
+    expect(list.months.map(m => [m.book, m.month, m.invoiced, m.paid])).toEqual([
+      ['customer', '2026-01', 30, 0],
+      ['customer', '2026-02', 50, 0],
+      ['customer', '2026-03', 0, 70],
+      ['government', '2026-01', 300, 0],
+      ['supplier', '2026-01', 100, 0],
+    ])
+    const data = await snapshot()
+    expect(data.records.find(r => r.id === 'rs1')!.remark).toBe('edited meanwhile')
+    expect(data.records.map(r => r.id).sort()).toEqual(['rc2', 'rc3', 'rc4', 'rg1', 'rs1'])
+
+    // The replaced book takes edits as before.
+    const edit = await body<WriteResult>(await call('/records/rc2', {
+      method: 'PATCH',
+      json: { chequeDate: '2026-02-10', chequeAmount: 50 },
+    }))
+    expect(edit.account).toMatchObject({ pendingCount: 0, paid: 50 })
+    expect(edit.months.book).toBe('customer')
+
+    // Ids that another book already uses change nothing.
+    const before = await snapshot()
+    const clash = await importAll({
+      accounts: [
+        account('g1', 'Taken id', 'customer'),
+      ],
+      records: [],
+    }, 2, 'customer')
+    expect(clash.status).toBe(409)
+    expect(await snapshot()).toEqual(before)
+  })
 })
 
-describe('views across suppliers', () => {
+describe('views across a book', () => {
   it('serves pending, latest, statistics and export pages', async () => {
     const now = Date.now()
-    const suppliers = [0, 1, 2].map(i => ({
+    const accounts: Account[] = [0, 1, 2].map(i => ({
       id: `v${i}`,
+      book: 'supplier',
       name: `View ${i}`,
       createdAt: now,
       updatedAt: now,
     }))
+    // A customer with the same kind of records, which no supplier view may show.
+    accounts.push({
+      id: 'cv',
+      book: 'customer',
+      name: 'View Customer',
+      createdAt: now,
+      updatedAt: now,
+    })
     const records: LedgerRecord[] = []
     for (let i = 0; i < 12; i++) {
       records.push({
         id: `vr${String(i).padStart(2, '0')}`,
-        supplierId: `v${i % 3}`,
+        accountId: `v${i % 3}`,
         invoiceDate: `2026-0${1 + (i % 6)}-1${i % 10}`,
         invoiceNo: `NO-${i}`,
         invoiceAmount: 100 * (i + 1),
@@ -559,10 +757,23 @@ describe('views across suppliers', () => {
         updatedAt: now + i,
       })
     }
-    expect((await importAll({ suppliers, records }, 5)).status).toBe(200)
+    records.push({
+      id: 'cvr',
+      accountId: 'cv',
+      invoiceDate: '2026-12-01',
+      invoiceNo: 'CUST-1',
+      invoiceAmount: 999,
+      chequeDate: null,
+      chequeNo: '',
+      chequeAmount: 0,
+      remark: 'needs a look too',
+      createdAt: now,
+      updatedAt: now,
+    })
+    expect((await importAll({ accounts, records }, 5)).status).toBe(200)
 
-    const pending = await body<{ records: LedgerRecord[] }>(await call(`/pending?suppliers=${encodeURIComponent(JSON.stringify(['v0', 'v2']))}`))
-    // Oldest invoice first within each supplier.
+    const pending = await body<{ records: LedgerRecord[] }>(await call(`/pending?accounts=${encodeURIComponent(JSON.stringify(['v0', 'v2']))}`))
+    // Oldest invoice first within each account.
     expect(pending.records.map(r => r.id)).toEqual([
       'vr06',
       'vr03',
@@ -572,17 +783,20 @@ describe('views across suppliers', () => {
       'vr05',
     ])
 
-    const search = await body<{ records: LedgerRecord[], truncated: boolean }>(await call('/pending?q=look'))
+    const search = await body<{ records: LedgerRecord[], truncated: boolean }>(await call('/pending?book=supplier&q=look'))
     expect(search).toEqual({
       records: [
         expect.objectContaining({ id: 'vr05' }),
       ],
       truncated: false,
     })
-    const byName = await body<{ records: LedgerRecord[] }>(await call('/pending?q=VIEW 1'))
+    const byName = await body<{ records: LedgerRecord[] }>(await call('/pending?book=supplier&q=VIEW 1'))
     expect(byName.records.map(r => r.id).sort()).toEqual(['vr01', 'vr07', 'vr10'])
+    const customers = await body<{ records: LedgerRecord[] }>(await call('/pending?book=customer&q=view'))
+    expect(customers.records.map(r => r.id)).toEqual(['cvr'])
+    expect((await body<{ records: LedgerRecord[] }>(await call('/pending?book=government&q=view'))).records).toEqual([])
 
-    const latest = await body<{ records: LedgerRecord[] }>(await call('/latest'))
+    const latest = await body<{ records: LedgerRecord[] }>(await call('/latest?book=supplier'))
     expect(latest.records.map(r => r.invoiceDate)).toEqual([
       '2026-06-15',
       '2026-06-11',
@@ -594,17 +808,23 @@ describe('views across suppliers', () => {
       '2026-03-12',
     ])
 
-    const stats = await body<{ rows: { supplierId: string, amount: number, count: number }[] }>(await call('/stats?metric=invoiced&from=2026-01&to=2026-03'))
-    expect(stats.rows.sort((a, b) => a.supplierId.localeCompare(b.supplierId))).toEqual([
-      { supplierId: 'v0', amount: 100 + 700, count: 2 },
-      { supplierId: 'v1', amount: 200 + 800, count: 2 },
-      { supplierId: 'v2', amount: 300 + 900, count: 2 },
+    expect((await body<{ records: LedgerRecord[] }>(await call('/latest?book=customer'))).records.map(r => r.id)).toEqual(['cvr'])
+
+    const stats = await body<{ rows: { accountId: string, amount: number, count: number }[] }>(await call('/stats?book=supplier&metric=invoiced&from=2026-01&to=2026-03'))
+    expect(stats.rows.sort((a, b) => a.accountId.localeCompare(b.accountId))).toEqual([
+      { accountId: 'v0', amount: 100 + 700, count: 2 },
+      { accountId: 'v1', amount: 200 + 800, count: 2 },
+      { accountId: 'v2', amount: 300 + 900, count: 2 },
     ])
-    const paid = await body<{ rows: unknown[] }>(await call('/stats?metric=paid&from=2026-07&to=2026-07'))
+    const paid = await body<{ rows: unknown[] }>(await call('/stats?book=supplier&metric=paid&from=2026-07&to=2026-07'))
     expect(paid.rows).toHaveLength(3)
+    const customerStats = await body<{ rows: unknown[] }>(await call('/stats?book=customer&metric=invoiced&from=2026-01&to=2026-12'))
+    expect(customerStats.rows).toEqual([
+      { accountId: 'cv', amount: 999, count: 1 },
+    ])
 
     const data = await snapshot()
-    expect(data.suppliers).toHaveLength(3)
-    expect(data.records.map(r => r.id).sort()).toEqual(records.map(r => r.id))
+    expect(data.accounts).toHaveLength(4)
+    expect(data.records.map(r => r.id).sort()).toEqual(records.map(r => r.id).sort())
   })
 })

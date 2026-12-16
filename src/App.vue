@@ -1,21 +1,22 @@
 <script setup lang="ts">
-import type { Supplier } from '../shared/types.ts'
+import type { Account } from '../shared/types.ts'
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import IconCloudOff from '~icons/lucide/cloud-off'
+import AccountDialog from './components/AccountDialog.vue'
 import AppSidebar from './components/AppSidebar.vue'
 import AppSpinner from './components/AppSpinner.vue'
 import ConfirmDialog from './components/ConfirmDialog.vue'
 import RouteProgress from './components/RouteProgress.vue'
-import SupplierDialog from './components/SupplierDialog.vue'
 import ToastHost from './components/ToastHost.vue'
+import { accountPath, currentBook } from './lib/books.ts'
 import { refresh, session, start } from './lib/store.ts'
 import { ui } from './lib/ui.ts'
 import LoginView from './views/LoginView.vue'
 
 const route = useRoute()
 const router = useRouter()
-/** On phones the supplier list is the home screen; elsewhere it is a sidebar. */
+/** On phones a book's account list is its home screen; elsewhere it is a sidebar. */
 const isHome = computed(() => route.name === 'home')
 
 onMounted(() => {
@@ -33,8 +34,8 @@ async function retry(): Promise<void> {
   }
 }
 
-function onSupplierCreated(supplier: Supplier): void {
-  void router.push(`/suppliers/${supplier.id}`)
+function onAccountCreated(account: Account): void {
+  void router.push(accountPath(account))
 }
 </script>
 
@@ -67,12 +68,15 @@ function onSupplierCreated(supplier: Supplier): void {
       :class="isHome ? 'flex' : 'max-md:hidden'"
     />
     <main class="min-h-dvh min-w-0 flex-1 pb-[env(safe-area-inset-bottom)]" :class="{ 'max-md:hidden': isHome }">
-      <RouterView />
+      <!-- Pages are keyed by book, so switching book starts the page afresh. -->
+      <RouterView v-slot="{ Component, route: shown }">
+        <component :is="Component" :key="String(shown.params.book ?? shown.name)" />
+      </RouterView>
     </main>
   </div>
 
   <RouteProgress />
-  <SupplierDialog v-model:open="ui.newSupplierOpen" @saved="onSupplierCreated" />
+  <AccountDialog v-model:open="ui.newAccountOpen" :book="currentBook()" @saved="onAccountCreated" />
   <ConfirmDialog />
   <ToastHost :sync-pill="session.ready && !isHome" />
 </template>

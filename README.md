@@ -1,6 +1,16 @@
-# Supplier Records
+# Account Records
 
-记录供应商发票和支票付款的单用户 Web 应用。数据存放在 Cloudflare D1，任何设备登录后读写的都是同一份数据。
+记录发票和支票付款的单用户 Web 应用，合并了原来的 Supplier Records 和 Customer Records。数据存放在 Cloudflare D1，任何设备登录后读写的都是同一份数据。
+
+数据分成三个账本，侧边栏顶部切换：
+
+| 账本 | 网址 | 对应旧版 |
+| --- | --- | --- |
+| Suppliers（供应商） | `/suppliers` | Supplier Records |
+| Customers（客户） | `/customers` | Customer Records |
+| Government（政府客户） | `/gov` | Customer Records (Gov) |
+
+每个账本有自己的账户列表、账目、待付发票、统计和概览，互不混合。同一个名称可以在不同账本里各出现一次。
 
 - 前端：Vue 3、Vue Router、Tailwind CSS 4，由 Vite 构建
 - 后端：Cloudflare Workers（静态资源和 `/api/*`），数据库为 Cloudflare D1
@@ -50,7 +60,7 @@ pnpm dev
 2. 创建 D1 数据库（`apac` 让主库靠近马来西亚）：
 
    ```bash
-   pnpm cf d1 create --name supplier-records --primary-location-hint apac
+   pnpm cf d1 create --name account-records --primary-location-hint apac
    ```
 
    把输出里的数据库 id 填进 `cloudflare.config.ts` 的 `D1_DATABASE_ID`，替换 `00000000-…` 占位值。本地数据库按 id 区分，改完后本地需要再运行一次 `pnpm db:migrate:local`。
@@ -75,7 +85,7 @@ pnpm dev
    pnpm run build && pnpm cf deploy --prebuilt --secrets-file production.secrets.env
    ```
 
-   部署完成后会显示网址，形如 `https://supplier-records.<你的子域>.workers.dev`。需要自定义域名时，可在 Cloudflare 控制台里给这个 Worker 添加。
+   部署完成后会显示网址，形如 `https://account-records.<你的子域>.workers.dev`。需要自定义域名时，可在 Cloudflare 控制台里给这个 Worker 添加。
 
 6. 令牌存好之后删除这个文件：
 
@@ -92,25 +102,30 @@ pnpm run deploy
 已上传的令牌会保留。要更换令牌（所有设备都会被登出）：
 
 ```bash
-pnpm cf workers secrets update AUTH_TOKEN --worker supplier-records
+pnpm cf workers secrets update AUTH_TOKEN --worker account-records
 ```
 
 ## 一次性数据迁移：旧版 → 新版
 
-旧版（GitHub Pages 上的版本）把数据存放在**浏览器的 localStorage** 里：每台设备、每个浏览器各有一份，彼此不同步。迁移就是把其中一份导出，再导入新版。
+旧版（GitHub Pages 上的 Supplier Records、Customer Records 和它的 Gov 页面）把数据存放在**浏览器的 localStorage** 里：每台设备、每个浏览器各有一份，彼此不同步。迁移就是把每个旧版各导出一份，再分别导入新版对应的账本。三个旧版要导入三次，每次只替换一个账本，其他账本不受影响。
 
-1. **先导出，再改动任何东西。** 在数据最完整的那台设备和浏览器上打开旧版，点击 **Backup**，保存下载的 JSON 文件（例如 `suppliers 2026-12-16 09-50-00.json`）。如果在几台设备上都用过，请每台都导出一份，然后选数据最完整的那份导入（导入会整体替换，不会合并）。
-2. 在旧版的统计页面记下核对用的数字：发票总额和支票总额（全部时间）。
+1. **先导出，再改动任何东西。** 在数据最完整的那台设备和浏览器上打开每个旧版页面，点击 **Backup**，保存下载的 JSON 文件：
+   - Supplier Records：文件名形如 `suppliers 2026-12-16 09-50-00.json`
+   - Customer Records 和 Gov 页面：文件名**都**形如 `customers 2026-12-16 09-50-00.json`，内容格式也一样，所以导出后请马上改名区分，例如 `customers …` 和 `gov …`
+
+   如果在几台设备上都用过，请每台都导出一份，然后选数据最完整的那份导入（导入会替换整个账本，不会合并）。
+2. 在每个旧版的统计页面记下核对用的数字：发票总额和支票总额（全部时间）。
 3. 按上一节完成部署。
-4. 在**时区与当初录入时相同**的设备上（例如马来西亚，UTC+8）打开新版并登录，进入 **Settings → Import or migrate → Choose file**，选择第 1 步的文件。旧版的日期是按设备时区保存的时间戳，所以要在同一时区转换。
-5. 预览会显示供应商数、记录数、发票总额、已付总额、日期范围，以及需要注意的问题（例如重名供应商）。核对无误后点击 **Replace all data with this file** 并确认。按钮上会显示进度，完成前请保持页面打开。
-6. 导入后在 **Statistics** 里选 **All time**，分别对比 **Invoiced** 和 **Paid** 与第 2 步记下的数字。
+4. 在**时区与当初录入时相同**的设备上（例如马来西亚，UTC+8）打开新版并登录，进入 **Settings → Import or migrate → Choose file**，选择一个文件。旧版的日期是按设备时区保存的时间戳，所以要在同一时区转换。
+5. 预览会显示文件类型、要导入的账本（**Import into**）、账户数、记录数、发票总额、已付总额、日期范围，以及需要注意的问题（例如重名）。供应商文件默认导入 Suppliers，客户文件默认导入 Customers；**Gov 页面的文件要手动选 Government**。核对无误后点击 **Replace … with this file** 并确认。按钮上会显示进度，完成前请保持页面打开。
+6. 对另外两个文件重复第 4、5 步。
+7. 导入后切换到每个账本，在 **Statistics** 里选 **All time**，分别对比 **Invoiced** 和 **Paid** 与第 2 步记下的数字。
 
 转换规则：
 
 | 旧版 | 新版 |
 | --- | --- |
-| 供应商名称 | 去掉首尾空格；空名称变成 `Unnamed supplier`；重名（不区分大小写）的变成 `名称 (2)`，并在预览中提示 |
+| 供应商或客户名称 | 去掉首尾空格；空名称变成 `Unnamed supplier` 或 `Unnamed customer`；同一文件里重名（不区分大小写）的变成 `名称 (2)`，并在预览中提示 |
 | 日期（毫秒时间戳） | 按本机时区换算成 `YYYY-MM-DD`；`0` 或空值表示没有日期 |
 | 金额（小数） | 以整数“分”保存，四舍五入到 0.01，避免浮点误差 |
 | 记录顺序 | 保留为创建顺序；账目表按发票日期排序（旧版的拖动排序不再保留） |
@@ -119,9 +134,9 @@ pnpm cf workers secrets update AUTH_TOKEN --worker supplier-records
 安全措施：
 
 - 导入先把数据分块（每块 1000 条）写进临时表，最后一步才一次性替换现有数据。中途出错或关闭页面，现有数据不变；网络短暂中断时会自动重试。
-- 新版的 **Settings → Download backup** 随时可以导出完整备份，这个文件也能在同一处重新导入。
+- 新版的 **Settings → Download backup** 随时可以导出完整备份（三个账本都在一个文件里），这个文件也能在同一处重新导入，会替换全部三个账本。旧版 Supplier Records 2.x 的备份文件也能导入，进入 Suppliers。
 - D1 自带 Time Travel，可以把数据库恢复到过去任意一分钟（免费版 7 天内，付费版 30 天内），见 `pnpm cf d1 time-travel restore --help`。
-- 旧版网站在删除部署流程后不会再更新，但会继续在线。核对完新版后，可以在 GitHub 仓库的 **Settings → Pages** 里停用它；在那之前，旧数据始终留在原来的浏览器里。
+- 旧版网站在删除部署流程后不会再更新，但会继续在线。核对完新版后，可以在两个 GitHub 仓库的 **Settings → Pages** 里停用它们；在那之前，旧数据始终留在原来的浏览器里。
 
 ## 目录结构
 
@@ -145,14 +160,14 @@ scripts/      d1-migrate.mjs：按 cloudflare.config.ts 里的 id 执行迁移
 
 ## 数据量与性能
 
-数据按需加载，按约 100 万条记录、几千个供应商设计：
+数据按需加载，按约 100 万条记录、几千个账户设计：
 
-- 服务器用触发器维护每个供应商、每个月的汇总（记录数、未付数和金额、最早未付日期、发票和支票合计）。打开应用只下载供应商列表和这些汇总；数据没有变化时，只确认一下版本号。
-- 账目按供应商和年份分页加载（每页 1000 条），长表格和列表分段渲染。
-- 待付发票、搜索、最新发票和统计都在服务器上查询，全部走索引。
+- 服务器用触发器维护每个账户、每个账本每个月的汇总（记录数、未付数和金额、最早未付日期、发票和支票合计）。打开应用只下载三个账本的账户列表和这些汇总；数据没有变化时，只确认一下版本号。
+- 账目按账户和年份分页加载（每页 1000 条），长表格和列表分段渲染。
+- 待付发票、搜索、最新发票和统计都在服务器上按账本查询，全部走索引，不会读到其他账本的数据。
 - 每次写入都会返回更新后的汇总，页面不用重新加载。
 
-本地实测：100 万条记录、3000 个供应商，Apple 芯片的 Mac 上运行 `pnpm dev`。部署到 Cloudflare 后，每个请求还要加上几十毫秒的网络时间。
+本地实测：100 万条记录、3000 个供应商，Apple 芯片的 Mac 上运行 `pnpm dev`（测于加入客户账本之前；之后每张表多了一个账本列，索引以账本开头，查询方式不变）。部署到 Cloudflare 后，每个请求还要加上几十毫秒的网络时间。
 
 | 操作 | 耗时 |
 | --- | --- |

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { LedgerRecord, SupplierSummary } from '../../shared/types.ts'
+import type { AccountSummary, LedgerRecord } from '../../shared/types.ts'
 import type { PendingSearch } from '~/lib/queries.ts'
 import { refDebounced } from '@vueuse/core'
 import { computed, ref, watch } from 'vue'
@@ -11,47 +11,55 @@ import LoadingState from '~/components/LoadingState.vue'
 import PageHeader from '~/components/PageHeader.vue'
 import SkeletonRows from '~/components/SkeletonRows.vue'
 import StatTile from '~/components/StatTile.vue'
+import { accountPath, useBook } from '~/lib/books.ts'
 import { formatCents, formatDate, plural } from '~/lib/format.ts'
 import { useProgressive } from '~/lib/progressive.ts'
-import { loadPending, PENDING_PER_SUPPLIER, pendingOf, searchPending, sortPending } from '~/lib/queries.ts'
-import { supplierById, suppliersByName, sync, totals } from '~/lib/store.ts'
+import { loadPending, PENDING_PER_ACCOUNT, pendingOf, searchPending, sortPending } from '~/lib/queries.ts'
+import { accountById, accountsByName, sync, totals } from '~/lib/store.ts'
 import { daysBetween, today } from '../../shared/dates.ts'
 
 interface Group {
-  supplier: SupplierSummary
+  account: AccountSummary
   /** Undefined while loading. */
   records: LedgerRecord[] | undefined
   count: number
   amount: number
 }
 
+const { book, info } = useBook()
+const bookTotals = computed(() => totals.value[book])
+/** Money owed to suppliers, or by customers. */
+const owedLabel = book === 'supplier'
+  ? 'Suppliers owed'
+  : 'Customers owing'
+
 const query = ref('')
 const search = refDebounced(computed(() => query.value.trim()), 300)
 const todayDate = today()
 
-// Without a search: every supplier owed money, by name, with its pending
-// invoices loaded as its group scrolls into view.
+// Without a search: every account with unpaid invoices, by name, with its
+// pending invoices loaded as its group scrolls into view.
 
-const owed = computed(() => suppliersByName.value.filter(s => s.pendingCount > 0))
+const owed = computed(() => accountsByName.value[book].filter(a => a.pendingCount > 0))
 const { limit, sentinel } = useProgressive({ step: 25 })
-const shownSuppliers = computed(() => owed.value.slice(0, limit.value))
+const shownAccounts = computed(() => owed.value.slice(0, limit.value))
 
-/** Loading the invoices of the suppliers on screen failed; they offer a retry. */
+/** Loading the invoices of the accounts on screen failed; they offer a retry. */
 const loadFailed = ref(false)
 
 function loadShown(): void {
   loadFailed.value = false
-  loadPending(shownSuppliers.value).catch(() => {
+  loadPending(shownAccounts.value).catch(() => {
     loadFailed.value = true
   })
 }
 
-watch([shownSuppliers, search], ([, q]) => {
+watch([shownAccounts, search], ([, q]) => {
   if (!q)
     loadShown()
 }, { immediate: true })
 
-// With a search: the server finds matching invoices across all suppliers.
+// With a search: the server finds matching invoices across the book's accounts.
 
 const results = ref<PendingSearch & { query: string } | null>(null)
 const searching = ref(false)
@@ -76,7 +84,7 @@ async function runSearch(q: string): Promise<void> {
   }
   searching.value = true
   try {
-    const found = await searchPending(q)
+    const found = await searchPending(book, q)
     if (search.value === q)
       results.value = { ...found, query: q }
   }
@@ -96,37 +104,37 @@ watch(search, runSearch)
 
 const groups = computed<Group[]>(() => {
   if (!search.value) {
-    return shownSuppliers.value.map(supplier => ({
-      supplier,
-      records: pendingOf(supplier),
-      count: supplier.pendingCount,
-      amount: supplier.pendingAmount,
+    return shownAccounts.value.map(account => ({
+      account,
+      records: pendingOf(account),
+      count: account.pendingCount,
+      amount: account.pendingAmount,
     }))
   }
   const found = results.value
   if (!found)
     return []
-  const bySupplier = new Map<string, LedgerRecord[]>()
+  const byAccount = new Map<string, LedgerRecord[]>()
   for (const record of found.records) {
-    let list = bySupplier.get(record.supplierId)
+    let list = byAccount.get(record.accountId)
     if (!list)
-      bySupplier.set(record.supplierId, list = [])
+      byAccount.set(record.accountId, list = [])
     list.push(record)
   }
   const list: Group[] = []
-  for (const [id, records] of bySupplier) {
-    const supplier = supplierById.value.get(id)
-    if (supplier) {
+  for (const [id, records] of byAccount) {
+    const account = accountById.value.get(id)
+    if (account) {
       list.push({
-        supplier,
+        account,
         records: sortPending(records),
         count: records.length,
         amount: records.reduce((sum, r) => sum + r.invoiceAmount, 0),
       })
     }
   }
-  const rank = new Map(suppliersByName.value.map((s, i) => [s.id, i]))
-  return list.sort((a, b) => rank.get(a.supplier.id)! - rank.get(b.supplier.id)!)
+  const rank = new Map(accountsByName.value[book].map((a, i) => [a.id, i]))
+  return list.sort((a, b) => rank.get(a.account.id)! - rank.get(b.account.id)!)
 })
 
 /** A search's totals are not known until its results are in. */
@@ -136,18 +144,18 @@ const tilesUpdating = computed(() => query.value.trim()
   ? searchBusy.value
   : sync.pending > 0)
 
-const hasMore = computed(() => !search.value && shownSuppliers.value.length < owed.value.length)
+const hasMore = computed(() => !search.value && shownAccounts.value.length < owed.value.length)
 
 const unpaid = computed(() => search.value
   ? {
       amount: groups.value.reduce((sum, g) => sum + g.amount, 0),
       count: groups.value.reduce((sum, g) => sum + g.count, 0),
     }
-  : { amount: totals.value.pendingAmount, count: totals.value.pendingCount })
+  : { amount: bookTotals.value.pendingAmount, count: bookTotals.value.pendingCount })
 
 const oldest = computed(() => {
   if (!search.value)
-    return totals.value.oldestPending
+    return bookTotals.value.oldestPending
   let date: string | null = null
   for (const group of groups.value) {
     for (const record of group.records ?? []) {
@@ -179,28 +187,25 @@ function ageClass(record: LedgerRecord): string {
 }
 
 function ledgerLink(group: Group, record?: LedgerRecord): string {
-  const year = record?.invoiceDate?.slice(0, 4)
-  return year
-    ? `/suppliers/${group.supplier.id}?year=${year}`
-    : `/suppliers/${group.supplier.id}`
+  return accountPath(group.account, record?.invoiceDate?.slice(0, 4))
 }
 </script>
 
 <template>
   <div class="mx-auto max-w-5xl px-4 py-5 sm:px-6 lg:px-8 lg:py-7">
-    <PageHeader title="Pending invoices" subtitle="Invoices without a cheque date, across all years" />
+    <PageHeader title="Pending invoices" subtitle="Invoices without a cheque date, across all years" :eyebrow="info.title" />
 
     <div class="mt-5 grid grid-cols-2 gap-3 lg:grid-cols-3">
       <StatTile label="Unpaid amount" :value="searchFailed ? '—' : formatCents(unpaid.amount)" :hint="searchFailed ? '' : plural(unpaid.count, 'invoice')" :loading="tilesLoading" :updating="tilesUpdating" />
-      <StatTile label="Suppliers owed" :value="searchFailed ? '—' : (search ? groups.length : totals.owed).toLocaleString()" :hint="search ? 'matching the search' : 'with unpaid invoices'" :loading="tilesLoading" :updating="tilesUpdating" />
+      <StatTile :label="owedLabel" :value="searchFailed ? '—' : (search ? groups.length : bookTotals.owed).toLocaleString()" :hint="search ? 'matching the search' : 'with unpaid invoices'" :loading="tilesLoading" :updating="tilesUpdating" />
       <StatTile class="max-lg:col-span-2" label="Oldest unpaid" :value="oldest ? formatDate(oldest) : '—'" :hint="oldest ? `${daysBetween(oldest, todayDate)} days ago` : ''" :loading="tilesLoading" :updating="tilesUpdating" />
     </div>
 
-    <div v-if="totals.pendingCount" class="mt-4 flex flex-wrap items-center gap-3">
+    <div v-if="bookTotals.pendingCount" class="mt-4 flex flex-wrap items-center gap-3">
       <label class="relative block w-full sm:w-80">
         <span class="sr-only">Search pending invoices</span>
         <IconSearch class="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-zinc-400" />
-        <input v-model="query" type="search" class="input pl-9" placeholder="Search supplier, invoice or remark">
+        <input v-model="query" type="search" class="input pl-9" :placeholder="`Search ${info.one}, invoice or remark`">
       </label>
       <span v-if="searchBusy && groups.length" class="flex animate-appear items-center gap-1.5 text-xs text-zinc-500 dark:text-zinc-400" role="status">
         <AppSpinner class="size-3.5" /> Searching…
@@ -211,10 +216,10 @@ function ledgerLink(group: Group, record?: LedgerRecord): string {
     </div>
 
     <div v-if="groups.length" class="mt-4 space-y-4 transition-opacity" :class="{ 'opacity-60': staleResults }" :aria-busy="staleResults || undefined">
-      <section v-for="group in groups" :key="group.supplier.id" class="card overflow-clip">
+      <section v-for="group in groups" :key="group.account.id" class="card overflow-clip">
         <header class="flex items-center gap-3 border-b border-zinc-100 px-4 py-3 dark:border-zinc-800">
           <RouterLink :to="ledgerLink(group)" class="min-w-0 flex-1 truncate font-semibold hover:underline">
-            {{ group.supplier.name }}
+            {{ group.account.name }}
           </RouterLink>
           <span class="text-xs text-zinc-500 dark:text-zinc-400">{{ plural(group.count, 'invoice') }}</span>
           <span class="font-semibold tabular">{{ formatCents(group.amount) }}</span>
@@ -225,7 +230,7 @@ function ledgerLink(group: Group, record?: LedgerRecord): string {
             Try again
           </button>
         </div>
-        <SkeletonRows v-else-if="!group.records" :rows="Math.min(group.count, 3)" :label="`Loading the invoices of ${group.supplier.name}…`" />
+        <SkeletonRows v-else-if="!group.records" :rows="Math.min(group.count, 3)" :label="`Loading the invoices of ${group.account.name}…`" />
         <ul v-else class="divide-y divide-zinc-100 dark:divide-zinc-800">
           <li v-for="record in group.records" :key="record.id">
             <RouterLink
@@ -242,7 +247,7 @@ function ledgerLink(group: Group, record?: LedgerRecord): string {
             </RouterLink>
           </li>
           <li v-if="!search && group.count > group.records.length" class="px-4 py-2.5 text-xs text-zinc-500 dark:text-zinc-400">
-            The oldest {{ PENDING_PER_SUPPLIER }} are shown.
+            The oldest {{ PENDING_PER_ACCOUNT }} are shown.
             <RouterLink :to="ledgerLink(group)" class="font-medium text-indigo-600 hover:underline dark:text-indigo-400">
               Open the ledger
             </RouterLink>
@@ -251,7 +256,7 @@ function ledgerLink(group: Group, record?: LedgerRecord): string {
         </ul>
       </section>
       <div v-if="hasMore" :ref="sentinel" class="py-4 text-center text-xs text-zinc-500" aria-hidden="true">
-        Loading more suppliers…
+        Loading more {{ info.many }}…
       </div>
     </div>
 

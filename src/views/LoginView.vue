@@ -34,14 +34,14 @@ async function submit(): Promise<void> {
     <form class="card w-full max-w-sm p-6 sm:p-7" @submit.prevent="submit">
       <img src="/favicon.svg" alt="" class="size-10">
       <h1 class="mt-5 text-lg font-semibold tracking-tight">
-        Supplier Records
+        Account Records
       </h1>
       <p class="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
         Enter your access token to open your records.
       </p>
 
       <!-- Lets password managers file the token under a name. -->
-      <input type="text" name="username" autocomplete="username" value="supplier-records" class="sr-only" tabindex="-1" aria-hidden="true" readonly>
+      <input type="text" name="username" autocomplete="username" value="account-records" class="sr-only" tabindex="-1" aria-hidden="true" readonly>
 
       <label class="label mt-6 block" for="token">Access token</label>
       <div class="relative mt-1.5">

@@ -51,20 +51,20 @@ async function expectSummariesMatchRecords(): Promise<void> {
   await DB.batch([
     ...[
       'records',
-      'suppliers',
-      'supplier_months',
+      'accounts',
+      'account_months',
       'months',
     ].map(t => DB.prepare(`DROP TABLE IF EXISTS import_${t}`)),
     ...staging.map(sql => DB.prepare(sql)),
-    DB.prepare('INSERT INTO import_suppliers (id, name, created_at, updated_at) SELECT id, name, created_at, updated_at FROM suppliers'),
+    DB.prepare('INSERT INTO import_accounts (id, book, name, created_at, updated_at) SELECT id, book, name, created_at, updated_at FROM accounts'),
     DB.prepare('INSERT INTO import_records SELECT * FROM records'),
     ...db.summaryStatements('import_', 'true').map(sql => DB.prepare(sql)),
   ])
   const columns = 'id, record_count, pending_count, pending_amount, oldest_pending, invoiced, invoice_count, paid, cheque_count'
   const pairs = [
-    [`SELECT ${columns} FROM suppliers ORDER BY id`, `SELECT ${columns} FROM import_suppliers ORDER BY id`],
-    ['SELECT * FROM supplier_months ORDER BY supplier_id, month', 'SELECT * FROM import_supplier_months ORDER BY supplier_id, month'],
-    ['SELECT * FROM months ORDER BY month', 'SELECT * FROM import_months ORDER BY month'],
+    [`SELECT ${columns} FROM accounts ORDER BY id`, `SELECT ${columns} FROM import_accounts ORDER BY id`],
+    ['SELECT * FROM account_months ORDER BY account_id, month', 'SELECT * FROM import_account_months ORDER BY account_id, month'],
+    ['SELECT * FROM months ORDER BY book, month', 'SELECT * FROM import_months ORDER BY book, month'],
   ] as const
   for (const [live, rebuilt] of pairs) {
     const [a, b] = await DB.batch([
@@ -75,8 +75,8 @@ async function expectSummariesMatchRecords(): Promise<void> {
   }
   await DB.batch([
     'records',
-    'suppliers',
-    'supplier_months',
+    'accounts',
+    'account_months',
     'months',
   ].map(t => DB.prepare(`DROP TABLE import_${t}`)))
 }
@@ -84,9 +84,17 @@ async function expectSummariesMatchRecords(): Promise<void> {
 describe('summaries kept by triggers', () => {
   it('match a rebuild from the records after random edits', async () => {
     const next = random(20261216)
-    const suppliers = ['s-a', 's-b', 's-c']
-    for (const id of suppliers)
-      await db.createSupplier(DB, { id, name: `Supplier ${id}` })
+    // Two in one book and one in another, so totals must stay apart by book.
+    const accounts = ['s-a', 's-b', 'c-c']
+    for (const id of accounts) {
+      await db.createAccount(DB, {
+        id,
+        book: id.startsWith('c-')
+          ? 'customer'
+          : 'supplier',
+        name: `Account ${id}`,
+      })
+    }
 
     const live: string[] = []
     let created = 0
@@ -96,7 +104,7 @@ describe('summaries kept by triggers', () => {
         const id = `r-${created++}`
         await db.createRecord(DB, {
           id,
-          supplierId: pick(next, suppliers),
+          accountId: pick(next, accounts),
           invoiceDate: null,
           invoiceNo: '',
           invoiceAmount: 0,
@@ -123,13 +131,13 @@ describe('summaries kept by triggers', () => {
     }
   })
 
-  it('drops everything of a deleted supplier in one write', async () => {
-    await db.createSupplier(DB, { id: 's-big', name: 'Big' })
+  it('drops everything of a deleted account in one write', async () => {
+    await db.createAccount(DB, { id: 's-big', book: 'supplier', name: 'Big' })
     for (let i = 0; i < 7; i++) {
       await db.createRecord(DB, {
         id: `big-${i}`,
-        supplierId: 's-big',
-        // 1999-0x: months no other supplier has, so their rows must go too.
+        accountId: 's-big',
+        // 1999-0x: months no other account has, so their rows must go too.
         invoiceDate: i < 2
           ? `1999-0${1 + i}-10`
           : `2025-0${1 + (i % 3)}-10`,
@@ -145,30 +153,32 @@ describe('summaries kept by triggers', () => {
         remark: '',
       })
     }
-    const revision = (await db.listSuppliers(DB, null)).revision
-    const result = await db.deleteSupplier(DB, 's-big')
+    const revision = (await db.listAccounts(DB, null)).revision
+    const result = await db.deleteAccount(DB, 's-big')
     expect(result.revision.before).toBe(revision)
     expect(result.revision.after).toBeGreaterThan(revision)
-    expect(result.supplier).toBeNull()
+    expect(result.account).toBeNull()
+    expect(result.months.book).toBe('supplier')
     expect(result.months.keys).toBeNull()
+    expect(result.months.rows.every(m => m.book === 'supplier')).toBe(true)
     expect(result.months.rows.some(m => m.month.startsWith('1999-'))).toBe(false)
-    const left = await DB.prepare(`SELECT (SELECT COUNT(*) FROM records WHERE supplier_id = 's-big') AS records,
-      (SELECT COUNT(*) FROM supplier_months WHERE supplier_id = 's-big') AS months,
+    const left = await DB.prepare(`SELECT (SELECT COUNT(*) FROM records WHERE account_id = 's-big') AS records,
+      (SELECT COUNT(*) FROM account_months WHERE account_id = 's-big') AS months,
       (SELECT COUNT(*) FROM months WHERE month LIKE '1999-%') AS lone`).first()
     expect(left).toEqual({ records: 0, months: 0, lone: 0 })
     await expectSummariesMatchRecords()
   })
 
   it('moves revisions forward on every change', async () => {
-    const before = (await db.listSuppliers(DB, null)).revision
-    const created = await db.createSupplier(DB, { id: 's-rev', name: 'Revisions' })
+    const before = (await db.listAccounts(DB, null)).revision
+    const created = await db.createAccount(DB, { id: 's-rev', book: 'government', name: 'Revisions' })
     expect(created.revision.before).toBe(before)
     expect(created.revision.after).toBeGreaterThan(before)
-    expect(created.supplier!.revision).toBe(created.revision.after)
+    expect(created.account!.revision).toBe(created.revision.after)
 
     const record = await db.createRecord(DB, {
       id: 'rev-1',
-      supplierId: 's-rev',
+      accountId: 's-rev',
       invoiceDate: '2026-01-02',
       invoiceNo: 'X',
       invoiceAmount: 5,
@@ -177,22 +187,43 @@ describe('summaries kept by triggers', () => {
       chequeAmount: 0,
       remark: '',
     })
-    expect(record.supplierRevision).toBe(created.supplier!.revision)
-    expect(record.supplier!.revision).toBeGreaterThan(created.supplier!.revision)
+    expect(record.accountRevision).toBe(created.account!.revision)
+    expect(record.account!.revision).toBeGreaterThan(created.account!.revision)
     expect(record.months).toEqual({
+      book: 'government',
       keys: ['2026-01'],
       rows: [
-        expect.objectContaining({ month: '2026-01' }),
+        expect.objectContaining({ book: 'government', month: '2026-01', invoiced: 5 }),
       ],
     })
 
     // A remark changes no total but still moves the revision.
     const remark = await db.updateRecord(DB, 'rev-1', { remark: 'hello' })
     expect(remark.revision.before).toBe(record.revision.after)
-    expect(remark.supplier!.revision).toBeGreaterThan(record.supplier!.revision)
-    expect(remark.supplier!.pendingCount).toBe(1)
+    expect(remark.account!.revision).toBeGreaterThan(record.account!.revision)
+    expect(remark.account!.pendingCount).toBe(1)
 
-    expect(await db.listSuppliers(DB, remark.revision.after)).toEqual({ revision: remark.revision.after, unchanged: true })
+    expect(await db.listAccounts(DB, remark.revision.after)).toEqual({ revision: remark.revision.after, unchanged: true })
+  })
+
+  it('keeps accounts in their book and records in their account', async () => {
+    await db.createAccount(DB, { id: 'k-1', book: 'supplier', name: 'Keeper' })
+    await db.createRecord(DB, {
+      id: 'k-r',
+      accountId: 'k-1',
+      invoiceDate: null,
+      invoiceNo: '',
+      invoiceAmount: 0,
+      chequeDate: null,
+      chequeNo: '',
+      chequeAmount: 0,
+      remark: '',
+    })
+    const stored = await DB.prepare('SELECT book FROM records WHERE id = ?1').bind('k-r').first<{ book: string }>()
+    expect(stored!.book).toBe('supplier')
+    await expect(DB.prepare(`UPDATE accounts SET book = 'customer' WHERE id = 'k-1'`).run()).rejects.toThrow('cannot move to another book')
+    await expect(DB.prepare(`UPDATE records SET book = 'customer' WHERE id = 'k-r'`).run()).rejects.toThrow('cannot move to another account')
+    await expect(DB.prepare(`INSERT INTO accounts (id, book, name, created_at, updated_at) VALUES ('k-2', 'vendor', 'X', 0, 0)`).run()).rejects.toThrow('CHECK constraint failed')
   })
 })
 
@@ -203,24 +234,27 @@ describe('query plans', () => {
   }
 
   it('reach records through indexes', async () => {
-    const pending = `SELECT invoice_date FROM records WHERE supplier_id = ?1 AND ${db.PENDING} AND invoice_date IS NOT NULL ORDER BY invoice_date LIMIT 1`
+    const pending = `SELECT invoice_date FROM records WHERE account_id = ?1 AND ${db.PENDING} AND invoice_date IS NOT NULL ORDER BY invoice_date LIMIT 1`
     expect(await plan(pending, 'x')).toMatch(/USING (COVERING )?INDEX records_pending__/)
 
-    const ledger = `SELECT * FROM records WHERE supplier_id = ?1 AND invoice_date >= ?2 AND invoice_date < ?3
+    const ledger = `SELECT * FROM records WHERE account_id = ?1 AND invoice_date >= ?2 AND invoice_date < ?3
       AND (invoice_date > ?4 OR (invoice_date = ?4 AND rowid > ?5)) ORDER BY invoice_date, rowid LIMIT 10`
     const ledgerPlan = await plan(ledger, 'x', '2026-01-01', '2027-01-01', '', 0)
-    expect(ledgerPlan).toMatch(/USING INDEX records_supplier__\w \(supplier_id=\? AND invoice_date>\? AND invoice_date<\?\)/)
+    expect(ledgerPlan).toMatch(/USING INDEX records_account__\w \(account_id=\? AND invoice_date>\? AND invoice_date<\?\)/)
     expect(ledgerPlan).not.toMatch(/TEMP B-TREE/)
 
-    const latest = 'SELECT * FROM records WHERE invoice_date IS NOT NULL ORDER BY invoice_date DESC, created_at DESC LIMIT 8'
-    expect(await plan(latest)).toMatch(/USING INDEX records_invoice_date__/)
-    expect(await plan(latest)).not.toMatch(/TEMP B-TREE/)
+    const latest = `SELECT * FROM records WHERE book = ?1 AND invoice_date IS NOT NULL ORDER BY invoice_date DESC, created_at DESC LIMIT 8`
+    expect(await plan(latest, 'supplier')).toMatch(/USING INDEX records_invoice_date__\w \(book=\? AND invoice_date>\?\)/)
+    expect(await plan(latest, 'supplier')).not.toMatch(/TEMP B-TREE/)
 
-    // A search reads only the pending rows, never the whole table.
-    const search = `SELECT id FROM records WHERE ${db.PENDING} AND (
-      supplier_id IN (SELECT id FROM suppliers WHERE instr(lower(name), ?1) > 0)
+    const stats = `SELECT account_id, SUM(invoiced) FROM account_months WHERE book = ?1 AND month >= ?2 AND month <= ?3 GROUP BY account_id`
+    expect(await plan(stats, 'supplier', '2026-01', '2026-12')).toMatch(/USING INDEX account_months_month__\w \(book=\? AND month>\? AND month<\?\)/)
+
+    // A search reads only the pending rows, never the whole table or the whole book.
+    const search = `SELECT id FROM records WHERE +book = ?2 AND ${db.PENDING} AND (
+      account_id IN (SELECT id FROM accounts WHERE book = ?2 AND instr(lower(name), ?1) > 0)
       OR instr(lower(invoice_no), ?1) > 0 OR instr(lower(remark), ?1) > 0) LIMIT 10`
-    const searchPlan = await plan(search, 'x')
+    const searchPlan = await plan(search, 'x', 'supplier')
     expect(searchPlan).toMatch(/SCAN records USING (COVERING )?INDEX records_pending__/)
     expect(searchPlan).not.toMatch(/SCAN records\n|SCAN records$/)
   })
@@ -228,7 +262,7 @@ describe('query plans', () => {
 
 describe('ledger pages', () => {
   it('walk a scope in pages without gaps or repeats', async () => {
-    await db.createSupplier(DB, { id: 's-page', name: 'Pages' })
+    await db.createAccount(DB, { id: 's-page', book: 'customer', name: 'Pages' })
     const dates = [
       null,
       null,
@@ -247,7 +281,7 @@ describe('ledger pages', () => {
       ids.push(id)
       await db.createRecord(DB, {
         id,
-        supplierId: 's-page',
+        accountId: 's-page',
         invoiceDate: date,
         invoiceNo: `P${i}`,
         invoiceAmount: 10,
