@@ -28,7 +28,7 @@ pnpm install
 cp .dev.vars.example .dev.vars
 ```
 
-`.dev.vars` 里的 `AUTH_TOKEN` 就是本地登录用的令牌（至少 16 个字符）。这个文件不会进入 git。
+`.dev.vars` 里的 `AUTH_TOKEN` 就是本地登录用的令牌，长度不限，但不能为空。这个文件不会进入 git。
 
 ```bash
 pnpm db:migrate:local

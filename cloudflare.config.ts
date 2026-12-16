@@ -1,7 +1,7 @@
 import { bindings, defineConfig } from 'cf/config'
 import * as entrypoint from './server/index.ts' with { type: 'cf-worker' }
 
-const D1_DATABASE_ID = '00000000-0000-4000-8000-000000000000'
+const D1_DATABASE_ID = '6c4eb892-179b-4879-a455-ec9ec40a0693'
 
 export default defineConfig({
   worker: {

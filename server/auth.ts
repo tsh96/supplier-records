@@ -6,7 +6,6 @@
 const SESSION_DAYS = 180
 /** Sessions with fewer days left than this are renewed on the next request. */
 const RENEW_DAYS = 150
-const MIN_TOKEN_LENGTH = 16
 const encoder = new TextEncoder()
 
 export interface AuthResult {
@@ -16,10 +15,9 @@ export interface AuthResult {
 }
 
 export function tokenProblem(secret: string | undefined): string | null {
+  // Any length is accepted; an empty token would let anyone sign in.
   if (!secret)
     return 'The AUTH_TOKEN secret is not set on the server.'
-  if (secret.length < MIN_TOKEN_LENGTH)
-    return `The AUTH_TOKEN secret must be at least ${MIN_TOKEN_LENGTH} characters.`
   return null
 }
 

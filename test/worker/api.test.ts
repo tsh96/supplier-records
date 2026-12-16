@@ -3,6 +3,7 @@ import type { Account, AccountsResponse, LedgerPage, LedgerRecord, Snapshot, Wri
 import { env } from 'cloudflare:test'
 import { exports } from 'cloudflare:workers'
 import { describe, expect, it } from 'vitest'
+import { tokenProblem } from '../../server/auth.ts'
 
 const ORIGIN = 'https://records.example'
 const TOKEN = 'test-token-0123456789'
@@ -89,6 +90,12 @@ async function importAll(data: Snapshot, chunk = 2, book: Book | null = null): P
 }
 
 describe('auth', () => {
+  it('accepts a token of any length, but not an empty one', () => {
+    expect(tokenProblem('abc')).toBeNull()
+    expect(tokenProblem('')).toBe('The AUTH_TOKEN secret is not set on the server.')
+    expect(tokenProblem(undefined)).toBe('The AUTH_TOKEN secret is not set on the server.')
+  })
+
   it('rejects requests without credentials', async () => {
     const response = await call('/accounts', { auth: false })
     expect(response.status).toBe(401)
