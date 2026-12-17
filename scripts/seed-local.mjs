@@ -177,10 +177,11 @@ const iso = t => new Date(t).toISOString().slice(0, 10)
 
 function record(i, config) {
   const t = START + Math.floor(rand() * ((END - START) / DAY)) * DAY
-  const undated = rand() < 0.01
   // Old invoices are nearly all paid; the last few months still have many open.
+  // Every record is dated: an undated one shows in every year of its ledger,
+  // as a row just added does, so the busiest accounts would fill with blanks.
   const age = (END - t) / DAY
-  const paid = !undated && rand() < (age > 120
+  const paid = rand() < (age > 120
     ? 0.995
     : 0.55)
   const amount = Math.round(1000 + rand() * 5_000_000)
@@ -190,15 +191,9 @@ function record(i, config) {
   return {
     id: `r${String(i).padStart(7, '0')}`,
     accountId: accountFor(config),
-    invoiceDate: undated
-      ? null
-      : iso(t),
-    invoiceNo: undated
-      ? ''
-      : `${config.prefix.toUpperCase()}-${100000 + i}`,
-    invoiceAmount: undated
-      ? 0
-      : amount,
+    invoiceDate: iso(t),
+    invoiceNo: `${config.prefix.toUpperCase()}-${100000 + i}`,
+    invoiceAmount: amount,
     chequeDate: paid
       ? iso(cheque)
       : null,
