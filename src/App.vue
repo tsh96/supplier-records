@@ -7,6 +7,7 @@ import AccountDialog from './components/AccountDialog.vue'
 import AppSidebar from './components/AppSidebar.vue'
 import AppSpinner from './components/AppSpinner.vue'
 import ConfirmDialog from './components/ConfirmDialog.vue'
+import OverflowTip from './components/OverflowTip.vue'
 import RouteProgress from './components/RouteProgress.vue'
 import ToastHost from './components/ToastHost.vue'
 import { accountPath, currentBook } from './lib/books.ts'
@@ -79,4 +80,5 @@ function onAccountCreated(account: Account): void {
   <AccountDialog v-model:open="ui.newAccountOpen" :book="currentBook()" @saved="onAccountCreated" />
   <ConfirmDialog />
   <ToastHost :sync-pill="session.ready && !isHome" />
+  <OverflowTip />
 </template>
