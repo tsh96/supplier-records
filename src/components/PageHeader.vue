@@ -20,7 +20,7 @@ const book = computed(() => currentBook())
     <RouterLink :to="bookPath(book)" class="btn btn-ghost btn-icon -ml-2 md:hidden" :aria-label="`Back to ${BOOK_INFO[book].title.toLowerCase()}`">
       <IconArrowLeft class="size-5" />
     </RouterLink>
-    <div class="min-w-0 flex-1">
+    <div class="min-w-40 flex-1">
       <p v-if="eyebrow" class="mb-0.5 text-[11px] font-semibold tracking-wider text-zinc-500 uppercase dark:text-zinc-400">
         {{ eyebrow }}
       </p>

@@ -343,11 +343,11 @@ const statusOptions = [
   <div v-if="account" class="mx-auto max-w-[1600px] px-4 py-5 sm:px-6 lg:px-8 lg:py-7">
     <PageHeader :title="account.name" :eyebrow="info.title" :subtitle="`${plural(account.recordCount, 'record')} in total`">
       <template #actions>
-        <button type="button" class="btn btn-ghost btn-icon" :title="`Rename ${info.one}`" :aria-label="`Rename ${info.one}`" @click="renameOpen = true">
-          <IconPencil class="size-4" />
+        <button type="button" class="btn btn-ghost" :aria-label="`Rename ${info.one}`" @click="renameOpen = true">
+          <IconPencil class="size-4" /> Rename
         </button>
-        <button type="button" class="btn btn-ghost btn-icon hover:text-red-600 dark:hover:text-red-400" :title="`Delete ${info.one}`" :aria-label="`Delete ${info.one}`" @click="removeAccount">
-          <IconTrash class="size-4" />
+        <button type="button" class="btn btn-ghost hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-500/10 dark:hover:text-red-400" :aria-label="`Delete ${info.one}`" @click="removeAccount">
+          <IconTrash class="size-4" /> Delete
         </button>
         <button v-if="!wide" type="button" class="btn btn-primary ml-1" @click="openRecord(null)">
           <IconPlus class="size-4" /> Add

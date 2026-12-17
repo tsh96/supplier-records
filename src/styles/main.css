@@ -38,9 +38,9 @@
     @apply bg-indigo-500/20;
   }
 
-  /* Native date pickers: quieter calendar icon that brightens on hover. */
+  /* Native date pickers: a calendar button that is always visible and brightens on hover. */
   input[type='date']::-webkit-calendar-picker-indicator {
-    opacity: 0.45;
+    opacity: 0.6;
     cursor: pointer;
   }
   input[type='date']:hover::-webkit-calendar-picker-indicator {
@@ -97,19 +97,19 @@
     @apply text-xs font-medium text-zinc-500 dark:text-zinc-400;
   }
 
-  /* Borderless inputs inside ledger table cells: they read as text until touched. */
+  /*
+   * Inputs inside ledger table cells. Each one is a soft filled field even when
+   * empty, so every cell that takes typing can be seen without hovering.
+   */
   .cell {
-    @apply h-8 w-full min-w-0 rounded-md border border-transparent bg-transparent px-2 text-sm text-zinc-900 transition-colors outline-none placeholder:text-zinc-300 hover:border-zinc-200 focus:border-indigo-400 focus:bg-white focus:ring-3 focus:ring-indigo-500/15 dark:text-zinc-100 dark:placeholder:text-zinc-600 dark:hover:border-zinc-700 dark:focus:bg-zinc-950;
+    @apply h-8 w-full min-w-0 rounded-md border border-zinc-200/70 bg-zinc-50 px-2 text-sm text-zinc-900 transition-colors outline-none placeholder:text-zinc-400 hover:border-zinc-300 hover:bg-white focus:border-indigo-400 focus:bg-white focus:ring-3 focus:ring-indigo-500/15 dark:border-zinc-700/60 dark:bg-zinc-800/50 dark:text-zinc-100 dark:placeholder:text-zinc-500 dark:hover:border-zinc-600 dark:hover:bg-zinc-800 dark:focus:bg-zinc-950;
   }
   .cell[aria-invalid='true'] {
     @apply border-red-400 bg-red-50 dark:bg-red-950/40;
   }
-  /* An empty date cell stays blank until hovered or focused, instead of showing dd/mm/yyyy on every row. */
-  .cell[data-empty]:not(:hover, :focus) {
-    color: transparent;
-  }
-  .cell[data-empty]:not(:hover, :focus)::-webkit-calendar-picker-indicator {
-    opacity: 0;
+  /* An empty date shows dd/mm/yyyy in the placeholder colour, with its calendar button. */
+  .cell[data-empty]:not(:focus) {
+    @apply text-zinc-400 dark:text-zinc-500;
   }
 
   .nav-link {

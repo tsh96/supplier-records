@@ -106,8 +106,8 @@ const version = __APP_VERSION__
       <h2 class="text-[11px] font-semibold tracking-wider text-zinc-500 uppercase dark:text-zinc-400">
         {{ info.title }} <span class="font-normal tabular">· {{ bookTotals.accounts.toLocaleString() }}</span>
       </h2>
-      <button type="button" class="btn btn-ghost btn-sm btn-icon" :title="`New ${info.one}`" :aria-label="`New ${info.one}`" @click="ui.newAccountOpen = true">
-        <IconPlus class="size-4" />
+      <button type="button" class="btn btn-ghost btn-sm -mr-1 gap-1 px-2" :aria-label="`New ${info.one}`" @click="ui.newAccountOpen = true">
+        <IconPlus class="size-4" /> New
       </button>
     </div>
     <div v-if="bookTotals.accounts > 6" class="mt-1.5 px-3">
@@ -118,15 +118,18 @@ const version = __APP_VERSION__
       </label>
     </div>
 
-    <ul class="mt-2 flex-1 space-y-px px-3 pb-3 md:overflow-y-auto" :aria-label="info.title">
+    <!-- relative: the list clips its own screen-reader text, which would otherwise stretch the page. -->
+    <ul class="relative mt-2 flex-1 space-y-px px-3 pb-3 md:overflow-y-auto" :aria-label="info.title">
+      <li v-if="shown.some(account => account.pendingCount)" class="px-2.5 pb-0.5 text-right text-[11px] font-medium text-zinc-400 dark:text-zinc-500" aria-hidden="true">
+        Unpaid
+      </li>
       <li v-for="account in shown" :key="account.id">
         <RouterLink :to="accountPath(account)" class="nav-link font-normal">
           <span class="min-w-0 flex-1 truncate">{{ account.name }}</span>
           <span
             v-if="account.pendingCount"
             class="shrink-0 text-[11px] font-medium text-amber-700 tabular dark:text-amber-400"
-            :title="`${account.pendingCount} unpaid`"
-          >{{ account.pendingCount.toLocaleString() }}</span>
+          >{{ account.pendingCount.toLocaleString() }}<span class="sr-only"> unpaid</span></span>
         </RouterLink>
       </li>
       <li v-if="shown.length < accounts.length" :ref="sentinel" class="px-2.5 py-2 text-xs text-zinc-500" aria-hidden="true">

@@ -49,24 +49,29 @@ function onKeydown(event: KeyboardEvent): void {
     emit('add', column)
 }
 
-function dotClass(record: LedgerRecord): string {
-  if (isPaid(record))
-    return 'bg-emerald-500'
-  if (isPending(record))
-    return 'bg-amber-400'
-  return 'bg-zinc-300 dark:bg-zinc-600'
+/** The status dot of each row, named in a legend above the table. */
+const STATUS = {
+  paid: { label: 'Paid', dot: 'bg-emerald-500' },
+  unpaid: { label: 'Unpaid', dot: 'bg-amber-400' },
+  empty: { label: 'Empty', dot: 'bg-zinc-300 dark:bg-zinc-600' },
 }
 
-function dotTitle(record: LedgerRecord): string {
-  return isPaid(record)
-    ? 'Paid'
-    : isPending(record)
-      ? 'Unpaid'
-      : 'Empty'
+function status(record: LedgerRecord): (typeof STATUS)[keyof typeof STATUS] {
+  if (isPaid(record))
+    return STATUS.paid
+  if (isPending(record))
+    return STATUS.unpaid
+  return STATUS.empty
 }
 </script>
 
 <template>
+  <ul v-if="rows.length || loading" class="mb-2 flex flex-wrap items-center justify-end gap-x-4 gap-y-1 text-xs text-zinc-500 dark:text-zinc-400" aria-label="Row status">
+    <li v-for="item in STATUS" :key="item.label" class="inline-flex items-center gap-1.5">
+      <span class="size-1.5 rounded-full" :class="item.dot" />
+      {{ item.label }}
+    </li>
+  </ul>
   <div class="card overflow-clip">
     <table class="w-full table-fixed border-separate border-spacing-0 text-sm">
       <colgroup>
@@ -120,13 +125,13 @@ function dotTitle(record: LedgerRecord): string {
           v-for="(record, index) in rows"
           :key="record.id"
           :data-row-id="record.id"
-          class="group bg-white transition-colors focus-within:bg-indigo-50/40 hover:bg-zinc-50/80 dark:bg-zinc-900 dark:focus-within:bg-indigo-500/5 dark:hover:bg-zinc-800/40 [&>td]:border-b [&>td]:border-zinc-100 [&>td]:px-1 [&>td]:py-1 dark:[&>td]:border-zinc-800/70"
+          class="bg-white transition-colors focus-within:bg-indigo-50/40 hover:bg-zinc-50/80 dark:bg-zinc-900 dark:focus-within:bg-indigo-500/5 dark:hover:bg-zinc-800/40 [&>td]:border-b [&>td]:border-zinc-100 [&>td]:px-1 [&>td]:py-1 dark:[&>td]:border-zinc-800/70"
           @focusin="emit('focusRow', record.id)"
           @focusout="onFocusOut($event, record.id)"
         >
           <td class="pl-3!">
             <div class="flex items-center gap-2">
-              <span class="size-1.5 shrink-0 rounded-full" :class="dotClass(record)" :title="dotTitle(record)" />
+              <span class="size-1.5 shrink-0 rounded-full" :class="status(record).dot" role="img" :aria-label="status(record).label" />
               <span class="text-xs text-zinc-400 tabular">{{ index + 1 }}</span>
             </div>
           </td>
@@ -203,7 +208,7 @@ function dotTitle(record: LedgerRecord): string {
           <td class="text-center">
             <button
               type="button"
-              class="btn btn-sm btn-icon btn-ghost text-zinc-400 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 hover:text-red-600 focus-visible:opacity-100 dark:hover:text-red-400"
+              class="btn btn-sm btn-icon btn-ghost text-zinc-400 hover:bg-red-50 hover:text-red-600 dark:text-zinc-500 dark:hover:bg-red-500/10 dark:hover:text-red-400"
               aria-label="Delete record"
               title="Delete record"
               @click="emit('delete', record.id)"
