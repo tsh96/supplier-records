@@ -36,7 +36,9 @@ import { isPaid, isPending } from '../../shared/types.ts'
 const props = defineProps<{ id: string }>()
 const route = useRoute()
 const router = useRouter()
-const wide = useMediaQuery('(min-width: 1280px)')
+// The table needs about 60rem. Below 1280px the sidebar no longer sits beside
+// the page (see ~/lib/ui.ts), so from 1024px the table has that room.
+const wide = useMediaQuery('(min-width: 1024px)')
 
 const { book, info } = useBook()
 const account = computed(() => accountById.value.get(props.id))

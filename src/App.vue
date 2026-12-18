@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { Account } from '../shared/types.ts'
-import { computed, onMounted, ref } from 'vue'
+import { useEventListener, useMediaQuery } from '@vueuse/core'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import IconCloudOff from '~icons/lucide/cloud-off'
 import AccountDialog from './components/AccountDialog.vue'
@@ -12,13 +13,53 @@ import RouteProgress from './components/RouteProgress.vue'
 import ToastHost from './components/ToastHost.vue'
 import { accountPath, currentBook } from './lib/books.ts'
 import { refresh, session, start } from './lib/store.ts'
-import { ui } from './lib/ui.ts'
+import { hideSidebar, sidebarDocked, ui } from './lib/ui.ts'
 import LoginView from './views/LoginView.vue'
 
 const route = useRoute()
 const router = useRouter()
 /** On phones a book's account list is its home screen; elsewhere it is a sidebar. */
 const isHome = computed(() => route.name === 'home')
+
+// Where the sidebar is not kept beside the page, it slides over it when asked for.
+const md = useMediaQuery('(min-width: 768px)')
+const sidebarOver = computed(() => md.value && !sidebarDocked.value && ui.sidebarOver)
+const sidebarLayout = computed(() => {
+  if (sidebarDocked.value)
+    return 'md:sticky md:top-0'
+  if (sidebarOver.value)
+    return 'md:fixed md:inset-y-0 md:left-0 md:z-40 motion-safe:md:animate-slide-in'
+  return 'md:hidden'
+})
+
+/** The button that opened the sidebar, given focus back when it closes. */
+let opener: HTMLElement | null = null
+watch(sidebarOver, (over) => {
+  if (over) {
+    opener = document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null
+    document.querySelector<HTMLElement>('#app-sidebar [data-sidebar-toggle]')?.focus()
+  }
+  else {
+    opener?.focus()
+    opener = null
+  }
+}, { flush: 'post' })
+
+// Picking a page closes it, and so does a window that grows to hold it.
+watch(() => route.fullPath, () => {
+  opener = null
+  ui.sidebarOver = false
+})
+watch(sidebarDocked, () => {
+  ui.sidebarOver = false
+})
+useEventListener(document, 'keydown', (event: KeyboardEvent) => {
+  const inDialog = event.target instanceof Element && event.target.closest('dialog')
+  if (event.key === 'Escape' && sidebarOver.value && !inDialog)
+    hideSidebar()
+})
 
 onMounted(() => {
   void start()
@@ -65,10 +106,13 @@ function onAccountCreated(account: Account): void {
 
   <div v-else class="md:flex">
     <AppSidebar
-      class="shrink-0 md:sticky md:top-0 md:h-dvh md:w-64"
-      :class="isHome ? 'flex' : 'max-md:hidden'"
+      id="app-sidebar"
+      class="shrink-0 md:h-dvh md:w-64"
+      :class="[isHome ? 'flex' : 'max-md:hidden', sidebarLayout]"
+      :over="sidebarOver"
     />
-    <main class="min-h-dvh min-w-0 flex-1 pb-[env(safe-area-inset-bottom)]" :class="{ 'max-md:hidden': isHome }">
+    <div v-if="sidebarOver" class="fixed inset-0 z-30 bg-zinc-950/30 motion-safe:animate-fade-in" aria-hidden="true" @click="hideSidebar" />
+    <main class="min-h-dvh min-w-0 flex-1 pb-[env(safe-area-inset-bottom)]" :class="{ 'max-md:hidden': isHome }" :inert="sidebarOver">
       <!-- Pages are keyed by book, so switching book starts the page afresh. -->
       <RouterView v-slot="{ Component, route: shown }">
         <component :is="Component" :key="String(shown.params.book ?? shown.name)" />

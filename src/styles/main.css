@@ -8,10 +8,18 @@
   /* Loading states fade in after a short pause, so a wait that ends quickly shows nothing. */
   --animate-appear: appear 200ms ease-out 150ms both;
   --animate-indeterminate: indeterminate 1.2s ease-in-out infinite;
+  /* The sidebar sliding over the page, and the shade behind it. */
+  --animate-slide-in: slide-in 180ms ease-out;
+  --animate-fade-in: appear 180ms ease-out;
 
   @keyframes appear {
     from {
       opacity: 0;
+    }
+  }
+  @keyframes slide-in {
+    from {
+      transform: translateX(-100%);
     }
   }
   @keyframes indeterminate {

@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import IconArrowLeft from '~icons/lucide/arrow-left'
+import IconPanelLeftOpen from '~icons/lucide/panel-left-open'
 import { bookPath, currentBook } from '~/lib/books.ts'
+import { showSidebar, sidebarDocked, ui } from '~/lib/ui.ts'
 import { BOOK_INFO } from '../../shared/books.ts'
 
 defineProps<{
@@ -20,6 +22,19 @@ const book = computed(() => currentBook())
     <RouterLink :to="bookPath(book)" class="btn btn-ghost btn-icon -ml-2 md:hidden" :aria-label="`Back to ${BOOK_INFO[book].title.toLowerCase()}`">
       <IconArrowLeft class="size-5" />
     </RouterLink>
+    <!-- Where the sidebar is not beside the page, it opens from here. -->
+    <button
+      v-if="!sidebarDocked"
+      type="button"
+      class="btn btn-ghost btn-icon -ml-2 max-md:hidden"
+      aria-label="Show sidebar"
+      title="Show sidebar"
+      aria-controls="app-sidebar"
+      :aria-expanded="ui.sidebarOver"
+      @click="showSidebar"
+    >
+      <IconPanelLeftOpen class="size-5" />
+    </button>
     <div class="min-w-40 flex-1">
       <p v-if="eyebrow" class="mb-0.5 text-[11px] font-semibold tracking-wider text-zinc-500 uppercase dark:text-zinc-400">
         {{ eyebrow }}

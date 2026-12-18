@@ -5,6 +5,7 @@ import { useRoute } from 'vue-router'
 import IconChart from '~icons/lucide/chart-column'
 import IconHourglass from '~icons/lucide/hourglass'
 import IconOverview from '~icons/lucide/layout-dashboard'
+import IconPanelLeftClose from '~icons/lucide/panel-left-close'
 import IconPlus from '~icons/lucide/plus'
 import IconSearch from '~icons/lucide/search'
 import IconSettings from '~icons/lucide/settings'
@@ -12,9 +13,14 @@ import { accountPath, bookPath, currentBook } from '~/lib/books.ts'
 import { plural } from '~/lib/format.ts'
 import { useProgressive } from '~/lib/progressive.ts'
 import { accountsByName, totals } from '~/lib/store.ts'
-import { ui } from '~/lib/ui.ts'
+import { hideSidebar, ui } from '~/lib/ui.ts'
 import { BOOK_INFO, BOOKS } from '../../shared/books.ts'
 import SyncIndicator from './SyncIndicator.vue'
+
+defineProps<{
+  /** Open over the page rather than beside it. */
+  over?: boolean
+}>()
 
 const route = useRoute()
 const book = computed(() => currentBook())
@@ -54,10 +60,23 @@ const version = __APP_VERSION__
 </script>
 
 <template>
-  <aside class="flex min-h-dvh flex-col border-zinc-200/80 bg-zinc-100/70 md:min-h-0 md:border-r dark:border-zinc-800 dark:bg-zinc-900/50">
-    <div class="flex h-14 shrink-0 items-center gap-2.5 px-4 pt-[env(safe-area-inset-top)] md:px-5">
+  <aside
+    class="flex min-h-dvh flex-col border-zinc-200/80 md:min-h-0 md:border-r dark:border-zinc-800"
+    :class="over ? 'bg-zinc-100 shadow-2xl dark:bg-zinc-900' : 'bg-zinc-100/70 dark:bg-zinc-900/50'"
+  >
+    <div class="flex h-14 shrink-0 items-center gap-2.5 px-4 pt-[env(safe-area-inset-top)] md:pr-3 md:pl-5">
       <img src="/favicon.svg" alt="" class="size-7">
-      <span class="font-semibold tracking-tight">Account Records</span>
+      <span class="min-w-0 flex-1 truncate font-semibold tracking-tight">Account Records</span>
+      <button
+        type="button"
+        class="btn btn-ghost btn-sm btn-icon max-md:hidden"
+        :aria-label="over ? 'Close sidebar' : 'Hide sidebar'"
+        :title="over ? 'Close sidebar' : 'Hide sidebar'"
+        data-sidebar-toggle
+        @click="hideSidebar"
+      >
+        <IconPanelLeftClose class="size-4" />
+      </button>
     </div>
 
     <nav class="px-3 pb-3" aria-label="Books">
