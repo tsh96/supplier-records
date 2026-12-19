@@ -1,6 +1,8 @@
 import type { Book } from '../shared/books.ts'
+import type { Named } from '../shared/names.ts'
 import type { Account, AccountsResponse, AccountSummary, ExportPage, LedgerPage, LedgerRecord, LedgerScope, MonthTotals, RecordFields, WriteResult } from '../shared/types.ts'
 import { BOOK_INFO } from '../shared/books.ts'
+import { nameKey } from '../shared/names.ts'
 import { HttpError } from './http.ts'
 
 /**
@@ -378,8 +380,26 @@ async function summary(db: D1Database, id: string): Promise<AccountSummary | nul
   return db.prepare(`SELECT ${SUMMARY_COLUMNS} FROM accounts WHERE id = ?1`).bind(id).first<AccountSummary>()
 }
 
+/**
+ * The name of another account in `book` that `name` would repeat, whatever
+ * the case, spacing and punctuation; null when it is free.
+ */
+async function nameInUse(db: D1Database, book: Book, name: string, except: string[]): Promise<string | null> {
+  const key = nameKey(name)
+  const { results } = await db.prepare('SELECT id, name FROM accounts WHERE book = ?1').bind(book).all<Named>()
+  return results.find(account => !except.includes(account.id) && nameKey(account.name) === key)?.name ?? null
+}
+
+function nameTaken(book: Book, existing: string): HttpError {
+  return new HttpError(409, `A ${noun(book)} named "${existing}" already exists.`)
+}
+
 export async function createAccount(db: D1Database, input: { id: string, book: Book, name: string }): Promise<WriteResult> {
   const now = Date.now()
+  // The account itself, if this is a retry, is told apart by its id below.
+  const existing = await nameInUse(db, input.book, input.name, [input.id])
+  if (existing)
+    throw nameTaken(input.book, existing)
   try {
     const { result } = await framed(db, input.id, input.book, [
       db.prepare('INSERT INTO accounts (id, book, name, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)').bind(input.id, input.book, input.name, now),
@@ -400,19 +420,22 @@ export async function createAccount(db: D1Database, input: { id: string, book: B
 }
 
 export async function renameAccount(db: D1Database, id: string, name: string): Promise<WriteResult> {
+  const account = await db.prepare('SELECT book FROM accounts WHERE id = ?1').bind(id).first<{ book: Book }>()
+  if (!account)
+    throw new HttpError(404, 'Account not found.')
+  const existing = await nameInUse(db, account.book, name, [id])
+  if (existing)
+    throw nameTaken(account.book, existing)
   let result: WriteResult
   try {
-    ({ result } = await framed(db, id, null, [
+    ({ result } = await framed(db, id, account.book, [
       db.prepare('UPDATE accounts SET name = ?1, updated_at = ?2 WHERE id = ?3').bind(name, Date.now(), id),
     ], []))
   }
   catch (error) {
     if (!isUnique(error))
       throw error
-    const existing = await summary(db, id)
-    throw new HttpError(409, `A ${existing
-      ? noun(existing.book)
-      : 'account'} named "${name}" already exists.`)
+    throw nameTaken(account.book, name)
   }
   if (!result.account)
     throw new HttpError(404, 'Account not found.')
@@ -429,6 +452,80 @@ export async function deleteAccount(db: D1Database, id: string): Promise<WriteRe
     db.prepare('DELETE FROM accounts WHERE id = ?1').bind(id),
   ], null)
   return result
+}
+
+const MOVED_TOTALS = [
+  'record_count',
+  'pending_count',
+  'pending_amount',
+  'invoiced',
+  'invoice_count',
+  'paid',
+  'cheque_count',
+]
+
+/**
+ * Puts every record of account `fromId` into account `intoId` of the same
+ * book and deletes `fromId`; `intoId` then takes `name`, when given. Totals
+ * move in a few statements, however many records there are.
+ */
+export async function mergeAccounts(db: D1Database, fromId: string, intoId: string, name: string | null): Promise<WriteResult> {
+  if (fromId === intoId)
+    throw new HttpError(400, 'An account cannot be merged with itself.')
+  const { results } = await db.prepare('SELECT id, book, name FROM accounts WHERE id IN (?1, ?2)')
+    .bind(fromId, intoId)
+    .all<Named & { book: Book }>()
+  const from = results.find(account => account.id === fromId)
+  const into = results.find(account => account.id === intoId)
+  if (!into)
+    throw new HttpError(404, 'The account to merge into no longer exists.')
+  // Already merged, perhaps by an earlier try of this same request.
+  if (!from)
+    return retried(db, await summary(db, intoId))
+  if (from.book !== into.book)
+    throw new HttpError(400, 'Only accounts of the same book can be merged.')
+  const rename = name !== null && name !== into.name
+  if (rename) {
+    const existing = await nameInUse(db, into.book, name, [fromId, intoId])
+    if (existing)
+      throw nameTaken(into.book, existing)
+  }
+
+  const now = Date.now()
+  const statements = [
+    db.prepare('UPDATE meta SET merge_from = ?1, merge_into = ?2 WHERE id = 1').bind(fromId, intoId),
+    db.prepare(`INSERT INTO account_months (account_id, month, book, invoiced, invoice_count, paid, cheque_count)
+      SELECT ?2, month, book, invoiced, invoice_count, paid, cheque_count FROM account_months WHERE account_id = ?1
+      ON CONFLICT (account_id, month) DO UPDATE SET invoiced = invoiced + excluded.invoiced,
+        invoice_count = invoice_count + excluded.invoice_count, paid = paid + excluded.paid,
+        cheque_count = cheque_count + excluded.cheque_count`).bind(fromId, intoId),
+    db.prepare('DELETE FROM account_months WHERE account_id = ?1').bind(fromId),
+    db.prepare(`UPDATE accounts SET
+      ${MOVED_TOTALS.map(column => `${column} = accounts.${column} + f.${column}`).join(',\n      ')},
+      oldest_pending = CASE WHEN f.oldest_pending IS NOT NULL
+        AND (accounts.oldest_pending IS NULL OR f.oldest_pending < accounts.oldest_pending)
+        THEN f.oldest_pending ELSE accounts.oldest_pending END,
+      updated_at = ?3
+    FROM (SELECT * FROM accounts WHERE id = ?1) AS f
+    WHERE accounts.id = ?2`).bind(fromId, intoId, now),
+    db.prepare('UPDATE records SET account_id = ?2 WHERE account_id = ?1').bind(fromId, intoId),
+    db.prepare('UPDATE meta SET merge_from = NULL, merge_into = NULL WHERE id = 1'),
+    // Its records and months are with the other account now, so the delete trigger finds nothing to take.
+    db.prepare('DELETE FROM accounts WHERE id = ?1').bind(fromId),
+  ]
+  // After the delete, so the name of the account merged away is free to take.
+  if (rename)
+    statements.push(db.prepare('UPDATE accounts SET name = ?1, updated_at = ?2 WHERE id = ?3').bind(name, now, intoId))
+  statements.push(db.prepare(`UPDATE accounts SET revision = (${META_REVISION}) WHERE id = ?1`).bind(intoId))
+  try {
+    const { result } = await framed(db, intoId, into.book, statements, [])
+    return result
+  }
+  catch (error) {
+    if (isUnique(error) && rename)
+      throw nameTaken(into.book, name)
+    throw error
+  }
 }
 
 /** Months, `YYYY-MM`, whose totals a record counts in. */

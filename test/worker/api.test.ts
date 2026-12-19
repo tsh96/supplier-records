@@ -175,7 +175,7 @@ describe('accounts and records', () => {
       json: { id: 'sup-2', book: 'supplier', name: 'acme hardware' },
     })
     expect(taken.status).toBe(409)
-    expect(((await taken.json()) as { error: string }).error).toBe('A supplier named "acme hardware" already exists.')
+    expect(((await taken.json()) as { error: string }).error).toBe('A supplier named "Acme Hardware" already exists.')
 
     const record = await call('/records', {
       method: 'POST',
@@ -293,7 +293,18 @@ describe('accounts and records', () => {
       json: { id: 'n-c2', book: 'customer', name: 'SAME NAME' },
     })
     expect(taken.status).toBe(409)
-    expect(((await taken.json()) as { error: string }).error).toBe('A customer named "SAME NAME" already exists.')
+    expect(((await taken.json()) as { error: string }).error).toBe('A customer named "Same Name" already exists.')
+    // Spacing and punctuation make no new name either.
+    const alike = await call('/accounts', {
+      method: 'POST',
+      json: { id: 'n-c3', book: 'customer', name: ' same-name. ' },
+    })
+    expect(alike.status).toBe(409)
+    const spaced = await call('/accounts/n-s', {
+      method: 'PATCH',
+      json: { name: '  Same   Name  Too ' },
+    })
+    expect((await body<WriteResult>(spaced)).account!.name).toBe('Same Name Too')
     expect((await call('/accounts/n-g', {
       method: 'PATCH',
       json: { name: 'same name' },
@@ -303,9 +314,124 @@ describe('accounts and records', () => {
     expect(list.accounts.filter(a => a.id.startsWith('n-')).map(a => [a.book, a.name])).toEqual([
       ['customer', 'Same Name'],
       ['government', 'same name'],
-      ['supplier', 'Same Name'],
+      ['supplier', 'Same Name Too'],
     ])
     await Promise.all(['n-s', 'n-c', 'n-g'].map(id => call(`/accounts/${id}`, { method: 'DELETE' })))
+  })
+
+  it('merges two accounts of a book into one', async () => {
+    for (const [id, book, name] of [
+      ['g-a', 'supplier', 'Ah Seng Electrical'],
+      ['g-b', 'supplier', 'AS Electrical'],
+      ['g-c', 'customer', 'Ah Seng Electrical'],
+      ['g-d', 'supplier', 'Other'],
+    ] as const) {
+      expect((await call('/accounts', {
+        method: 'POST',
+        json: { id, book, name },
+      })).status).toBe(201)
+    }
+    const records = [
+      {
+        id: 'g-1',
+        accountId: 'g-a',
+        invoiceDate: '2025-01-15',
+        invoiceNo: 'I1',
+        invoiceAmount: 100,
+      },
+      {
+        id: 'g-2',
+        accountId: 'g-a',
+        invoiceDate: '2025-02-01',
+        invoiceAmount: 50,
+        chequeDate: '2025-02-10',
+        chequeAmount: 50,
+      },
+      {
+        id: 'g-3',
+        accountId: 'g-b',
+        invoiceDate: '2024-12-31',
+        invoiceNo: 'I2',
+        invoiceAmount: 30,
+      },
+      {
+        id: 'g-4',
+        accountId: 'g-b',
+        invoiceDate: '2025-01-20',
+        invoiceAmount: 70,
+        chequeDate: '2025-01-25',
+        chequeAmount: 70,
+      },
+    ]
+    for (const record of records)
+      expect((await call('/records', { method: 'POST', json: record })).status).toBe(201)
+
+    const refused = [
+      [
+        { into: 'g-a' },
+        'g-a',
+        400,
+      ],
+      [
+        { into: 'g-c' },
+        'g-b',
+        400,
+      ],
+      [
+        { into: 'g-missing' },
+        'g-b',
+        404,
+      ],
+      [
+        { into: 'g-a', name: 'other' },
+        'g-b',
+        409,
+      ],
+      [
+        { into: 'g-a', name: '  ' },
+        'g-b',
+        400,
+      ],
+    ] as const
+    for (const [json, from, status] of refused)
+      expect((await call(`/accounts/${from}/merge`, { method: 'POST', json })).status).toBe(status)
+
+    const merged = await call('/accounts/g-b/merge', {
+      method: 'POST',
+      json: { into: 'g-a', name: 'AS Electrical' },
+    })
+    expect(merged.status).toBe(200)
+    const result = await body<WriteResult>(merged)
+    expect(result.account).toMatchObject({
+      id: 'g-a',
+      name: 'AS Electrical',
+      recordCount: 4,
+      pendingCount: 2,
+      pendingAmount: 130,
+      oldestPending: '2024-12-31',
+      invoiced: 250,
+      invoiceCount: 4,
+      paid: 120,
+      chequeCount: 2,
+    })
+    expect(result.revision.after).toBeGreaterThan(result.revision.before)
+
+    const list = await listed()
+    expect(list.accounts.some(a => a.id === 'g-b')).toBe(false)
+    const ledger = await body<LedgerPage>(await call('/accounts/g-a/records?year=all'))
+    expect(ledger.records.map(r => r.id).sort()).toEqual(['g-1', 'g-2', 'g-3', 'g-4'])
+    expect(ledger.years).toEqual([2025, 2024])
+    expect(ledger.revision).toBe(result.account!.revision)
+
+    // A retry of a merge that went through changes nothing more.
+    const retry = await call('/accounts/g-b/merge', {
+      method: 'POST',
+      json: { into: 'g-a', name: 'AS Electrical' },
+    })
+    expect(retry.status).toBe(200)
+    expect((await body<WriteResult>(retry)).revision.before).toBe(-1)
+
+    await Promise.all(['g-a', 'g-c', 'g-d'].map(id => call(`/accounts/${id}`, { method: 'DELETE' })))
   })
 
   it('validates input', async () => {

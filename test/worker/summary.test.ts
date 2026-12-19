@@ -169,6 +169,49 @@ describe('summaries kept by triggers', () => {
     await expectSummariesMatchRecords()
   })
 
+  it('moves totals with the records when accounts merge', async () => {
+    const next = random(20261219)
+    const accounts = ['m-1', 'm-2', 'm-3']
+    for (const id of accounts)
+      await db.createAccount(DB, { id, book: 'customer', name: `Merge ${id}` })
+    for (let i = 0; i < 60; i++) {
+      await db.createRecord(DB, {
+        id: `m-r${i}`,
+        accountId: pick(next, accounts),
+        invoiceDate: null,
+        invoiceNo: '',
+        invoiceAmount: 0,
+        chequeDate: null,
+        chequeNo: '',
+        chequeAmount: 0,
+        remark: '',
+        ...randomFields(next),
+      })
+    }
+    const counts = Object.fromEntries((await db.listAccounts(DB, null) as { accounts: { id: string, recordCount: number }[] })
+      .accounts.filter(a => a.id.startsWith('m-')).map(a => [a.id, a.recordCount]))
+
+    const first = await db.mergeAccounts(DB, 'm-2', 'm-1', null)
+    expect(first.account).toMatchObject({ id: 'm-1', name: 'Merge m-1', recordCount: counts['m-1']! + counts['m-2']! })
+    expect(first.account!.revision).toBe(first.revision.after)
+    expect(first.months).toEqual({ book: 'customer', keys: [], rows: [] })
+    await expectSummariesMatchRecords()
+
+    // The account merged into takes the name of the one merged away.
+    const second = await db.mergeAccounts(DB, 'm-3', 'm-1', 'Merge m-3')
+    expect(second.revision.before).toBe(first.revision.after)
+    expect(second.account).toMatchObject({ id: 'm-1', name: 'Merge m-3', recordCount: 60 })
+    await expectSummariesMatchRecords()
+
+    const left = await DB.prepare(`SELECT (SELECT COUNT(*) FROM accounts WHERE id IN ('m-2', 'm-3')) AS accounts,
+      (SELECT COUNT(*) FROM records WHERE id LIKE 'm-r%' AND account_id <> 'm-1') AS records,
+      (SELECT merge_from IS NULL AND merge_into IS NULL FROM meta) AS cleared`).first()
+    expect(left).toEqual({ accounts: 0, records: 0, cleared: 1 })
+    // Outside a merge, records still stay in their account.
+    await db.createAccount(DB, { id: 'm-4', book: 'customer', name: 'Merge m-4' })
+    await expect(DB.prepare(`UPDATE records SET account_id = 'm-4' WHERE id = 'm-r0'`).run()).rejects.toThrow('cannot move to another account')
+  })
+
   it('moves revisions forward on every change', async () => {
     const before = (await db.listAccounts(DB, null)).revision
     const created = await db.createAccount(DB, { id: 's-rev', book: 'government', name: 'Revisions' })

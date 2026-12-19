@@ -15,6 +15,7 @@ import { useProgressive } from '~/lib/progressive.ts'
 import { accountsByName, totals } from '~/lib/store.ts'
 import { hideSidebar, ui } from '~/lib/ui.ts'
 import { BOOK_INFO, BOOKS } from '../../shared/books.ts'
+import { searchNames } from '../../shared/names.ts'
 import SyncIndicator from './SyncIndicator.vue'
 
 defineProps<{
@@ -45,9 +46,8 @@ function bookTitle(target: Book): string {
 const query = ref('')
 const accounts = computed(() => {
   const all = accountsByName.value[book.value]
-  const q = query.value.trim().toLowerCase()
-  return q
-    ? all.filter(a => a.name.toLowerCase().includes(q))
+  return query.value.trim()
+    ? searchNames(query.value, all)
     : all
 })
 // Thousands of accounts render a few hundred at a time as the list scrolls.

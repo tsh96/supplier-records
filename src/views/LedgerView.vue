@@ -7,18 +7,21 @@ import { useRoute, useRouter } from 'vue-router'
 import IconChevronLeft from '~icons/lucide/chevron-left'
 import IconChevronRight from '~icons/lucide/chevron-right'
 import IconFilter from '~icons/lucide/list-filter'
+import IconMerge from '~icons/lucide/merge'
 import IconPencil from '~icons/lucide/pencil'
 import IconPlus from '~icons/lucide/plus'
 import IconReceipt from '~icons/lucide/receipt'
 import IconSearch from '~icons/lucide/search'
 import IconTrash from '~icons/lucide/trash'
 import IconX from '~icons/lucide/x'
+import AccountCombobox from '~/components/AccountCombobox.vue'
 import AccountDialog from '~/components/AccountDialog.vue'
 import AppSpinner from '~/components/AppSpinner.vue'
 import DateInput from '~/components/DateInput.vue'
 import EmptyState from '~/components/EmptyState.vue'
 import LedgerList from '~/components/LedgerList.vue'
 import LedgerTable from '~/components/LedgerTable.vue'
+import MergeDialog from '~/components/MergeDialog.vue'
 import PageHeader from '~/components/PageHeader.vue'
 import RecordDialog from '~/components/RecordDialog.vue'
 import SegmentedControl from '~/components/SegmentedControl.vue'
@@ -28,8 +31,9 @@ import { accountPath, bookPath, capitalize, useBook } from '~/lib/books.ts'
 import { confirm } from '~/lib/confirm.ts'
 import { formatCents, plural } from '~/lib/format.ts'
 import { useProgressive } from '~/lib/progressive.ts'
-import { accountById, addRecord, deleteAccount, deleteRecord, openLedger, restoreRecord, scopeKey, updateRecord } from '~/lib/store.ts'
+import { accountById, addRecord, deleteAccount, deleteRecord, mergeAccounts, mergeTarget, openLedger, restoreRecord, scopeKey, updateRecord } from '~/lib/store.ts'
 import { toast } from '~/lib/toast.ts'
+import { rememberAccount, ui } from '~/lib/ui.ts'
 import { yearOf } from '../../shared/dates.ts'
 import { isPaid, isPending } from '../../shared/types.ts'
 
@@ -52,6 +56,19 @@ watch(account, (found) => {
     })
   }
 }, { immediate: true })
+
+// Switching to another account of the book, from a search in the header.
+
+watch(() => props.id, rememberAccount, { immediate: true })
+/** The accounts of this book opened lately, offered before anything is typed. */
+const recent = computed(() => ui.recentAccounts
+  .map(id => accountById.value.get(id))
+  .filter((other): other is NonNullable<typeof other> => !!other && other.book === book && other.id !== props.id)
+  .slice(0, 6))
+
+function switchTo(other: { id: string, book: typeof book }): void {
+  void router.push(accountPath(other))
+}
 
 // Filters
 
@@ -313,6 +330,21 @@ function saveDialog(fields: RecordFields): void {
 // Account actions
 
 const renameOpen = ref(false)
+const mergeOpen = ref(false)
+
+async function merge(otherId: string, name: string): Promise<void> {
+  const shownId = props.id
+  const kept = mergeTarget(shownId, otherId)
+  if (!kept)
+    return
+  // To the account that stays first, so this page never shows one that is gone.
+  if (kept.id !== shownId)
+    await router.push(accountPath(kept))
+  if (!mergeAccounts(shownId, otherId, name))
+    return
+  ledger.value = openLedger(kept.id, scope.value)
+  toast(`Merged into ${name}`)
+}
 
 async function removeAccount(): Promise<void> {
   const target = account.value
@@ -345,11 +377,25 @@ const statusOptions = [
   <div v-if="account" class="mx-auto max-w-[1600px] px-4 py-5 sm:px-6 lg:px-8 lg:py-7">
     <PageHeader :title="account.name" :eyebrow="info.title" :subtitle="`${plural(account.recordCount, 'record')} in total`">
       <template #actions>
-        <button type="button" class="btn btn-ghost" :aria-label="`Rename ${info.one}`" @click="renameOpen = true">
-          <IconPencil class="size-4" /> Rename
+        <AccountCombobox
+          class="mr-1 w-60 max-md:hidden"
+          :book="book"
+          :exclude="[account.id]"
+          :placeholder="`Switch ${info.one}`"
+          :label="`Open another ${info.one}`"
+          :suggestions="recent"
+          suggestions-label="Recently opened"
+          shortcut
+          @pick="switchTo"
+        />
+        <button type="button" class="btn btn-ghost max-sm:w-9 max-sm:px-0" :aria-label="`Rename ${info.one}`" title="Rename" @click="renameOpen = true">
+          <IconPencil class="size-4" /> <span class="max-sm:hidden">Rename</span>
         </button>
-        <button type="button" class="btn btn-ghost hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-500/10 dark:hover:text-red-400" :aria-label="`Delete ${info.one}`" @click="removeAccount">
-          <IconTrash class="size-4" /> Delete
+        <button type="button" class="btn btn-ghost max-sm:w-9 max-sm:px-0" :aria-label="`Merge with another ${info.one}`" title="Merge with another" @click="mergeOpen = true">
+          <IconMerge class="size-4" /> <span class="max-sm:hidden">Merge</span>
+        </button>
+        <button type="button" class="btn btn-ghost max-sm:w-9 max-sm:px-0 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-500/10 dark:hover:text-red-400" :aria-label="`Delete ${info.one}`" title="Delete" @click="removeAccount">
+          <IconTrash class="size-4" /> <span class="max-sm:hidden">Delete</span>
         </button>
         <button v-if="!wide" type="button" class="btn btn-primary ml-1" @click="openRecord(null)">
           <IconPlus class="size-4" /> Add
@@ -487,6 +533,7 @@ const statusOptions = [
 
     <RecordDialog v-model:open="dialogOpen" :record="dialogRecord" @save="saveDialog" @delete="removeRecord" />
     <AccountDialog v-model:open="renameOpen" :book="book" :account="account" />
+    <MergeDialog v-model:open="mergeOpen" :account="account" @merge="merge" />
   </div>
 
   <div v-else class="mx-auto max-w-3xl px-4 py-5 sm:px-6 lg:px-8 lg:py-7">

@@ -100,6 +100,12 @@ pnpm dev
 pnpm run deploy
 ```
 
+如果这次更新在 `migrations/` 里加了新文件，先在线上数据库应用它，再部署：
+
+```bash
+pnpm db:migrate:remote
+```
+
 已上传的令牌会保留。要更换令牌（所有设备都会被登出）：
 
 ```bash

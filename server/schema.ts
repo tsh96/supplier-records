@@ -3,6 +3,7 @@ import type { LedgerScope } from '../shared/types.ts'
 import { z } from 'zod'
 import { BOOKS, isBook } from '../shared/books.ts'
 import { isValidDate } from '../shared/dates.ts'
+import { cleanName } from '../shared/names.ts'
 import { HttpError } from './http.ts'
 
 const id = z.string().regex(/^[\w-]{1,64}$/, 'Invalid id.')
@@ -15,8 +16,16 @@ const timestamp = z.int().nonnegative()
 export const book = z.enum(BOOKS, 'Expected a book: supplier, customer or government.')
 export const accountName = z.string().trim().min(1, 'A name is required.').max(120)
 
-export const accountCreate = z.object({ id, book, name: accountName })
-export const accountUpdate = z.object({ name: accountName })
+/** A name typed for a new or renamed account, stored with its spacing tidied. */
+const newAccountName = accountName.transform(cleanName)
+
+export const accountCreate = z.object({ id, book, name: newAccountName })
+export const accountUpdate = z.object({ name: newAccountName })
+/** Merges the account in the path into `into`, which takes `name` when given. */
+export const accountMerge = z.object({
+  into: id,
+  name: newAccountName.optional(),
+})
 
 const recordFields = {
   invoiceDate: date,

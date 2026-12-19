@@ -1,7 +1,7 @@
 import { authenticate, clearedSessionCookie, sessionCookie, tokenMatches, tokenProblem } from './auth.ts'
 import * as db from './db.ts'
 import { errorResponse, HttpError, json, noContent, readJson } from './http.ts'
-import { accountCreate, accountUpdate, bookParam, importAccounts, importCommit, importRecords, importStart, ledgerScope, parse, pendingAccounts, recordCreate, recordPatch, statsQuery } from './schema.ts'
+import { accountCreate, accountMerge, accountUpdate, bookParam, importAccounts, importCommit, importRecords, importStart, ledgerScope, parse, pendingAccounts, recordCreate, recordPatch, statsQuery } from './schema.ts'
 
 interface Context {
   request: Request
@@ -68,6 +68,11 @@ route('PATCH', '/accounts/:id', async ({ request, env, params }) => {
 })
 
 route('DELETE', '/accounts/:id', async ({ env, params }) => json(await db.deleteAccount(env.DB, params.id!)))
+
+route('POST', '/accounts/:id/merge', async ({ request, env, params }) => {
+  const { into, name } = parse(accountMerge, await readJson(request))
+  return json(await db.mergeAccounts(env.DB, params.id!, into, name ?? null))
+})
 
 route('GET', '/accounts/:id/records', async ({ url, env, params }) => {
   const scope = ledgerScope(url.searchParams)

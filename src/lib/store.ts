@@ -19,6 +19,7 @@ import type { Book } from '../../shared/books.ts'
 import type { AccountsResponse, AccountSummary, LedgerPage, LedgerRecord, LedgerScope, MonthTotals, RecordFields, WriteResult } from '../../shared/types.ts'
 import { computed, reactive } from 'vue'
 import { BOOKS } from '../../shared/books.ts'
+import { cleanName, nameKey } from '../../shared/names.ts'
 import { emptyRecordFields, RECORD_FIELD_KEYS } from '../../shared/types.ts'
 import { api, ApiError } from './api.ts'
 import { toast } from './toast.ts'
@@ -520,9 +521,10 @@ export function flushPending(): void {
 
 // Accounts
 
+/** Another account of `book` with this name, whatever the case, spacing and punctuation. */
 export function findAccountByName(book: Book, name: string, exceptId?: string): AccountSummary | undefined {
-  const wanted = name.trim().toLowerCase()
-  return db.accounts.find(a => a.book === book && a.id !== exceptId && a.name.toLowerCase() === wanted)
+  const wanted = nameKey(name)
+  return db.accounts.find(a => a.book === book && a.id !== exceptId && nameKey(a.name) === wanted)
 }
 
 export function createAccount(book: Book, name: string): AccountSummary {
@@ -530,7 +532,7 @@ export function createAccount(book: Book, name: string): AccountSummary {
   const account: AccountSummary = {
     id: crypto.randomUUID(),
     book,
-    name: name.trim(),
+    name: cleanName(name),
     createdAt: now,
     updatedAt: now,
     revision: 0,
@@ -550,7 +552,7 @@ export function createAccount(book: Book, name: string): AccountSummary {
 
 export function renameAccount(id: string, name: string): void {
   const account = accountById.value.get(id)
-  const trimmed = name.trim()
+  const trimmed = cleanName(name)
   if (!account || account.name === trimmed)
     return
   account.name = trimmed
@@ -567,6 +569,64 @@ export function deleteAccount(id: string): void {
     ledgers.delete(ledger.key)
   db.accounts = db.accounts.filter(a => a.id !== id)
   enqueue(null, () => write('DELETE', `/accounts/${id}`))
+}
+
+/** Of two accounts of a book to merge, the one that stays: the one with more records, which moves fewer. */
+export function mergeTarget(firstId: string, secondId: string): AccountSummary | undefined {
+  const first = accountById.value.get(firstId)
+  const second = accountById.value.get(secondId)
+  if (!first || !second || first === second || first.book !== second.book)
+    return undefined
+  return first.recordCount > second.recordCount
+    ? first
+    : second
+}
+
+/**
+ * Makes two accounts of a book one, named `name`: the records of the one with
+ * fewer move to the other, so the server writes as little as it can, and the
+ * first is deleted. Returns the account that is left.
+ */
+export function mergeAccounts(firstId: string, secondId: string, name: string): AccountSummary | undefined {
+  const into = mergeTarget(firstId, secondId)
+  const from = accountById.value.get(into?.id === firstId
+    ? secondId
+    : firstId)
+  if (!into || !from)
+    return undefined
+  const newName = cleanName(name)
+  const body = newName === into.name
+    ? { into: into.id }
+    : { into: into.id, name: newName }
+
+  // Edits waiting on either account go first; the queue keeps them in order.
+  for (const [recordId, patch] of patches) {
+    if (patch.accountId === from.id || patch.accountId === into.id)
+      flushPatch(recordId)
+  }
+  for (const key of [
+    'recordCount',
+    'pendingCount',
+    'pendingAmount',
+    'invoiced',
+    'invoiceCount',
+    'paid',
+    'chequeCount',
+  ] as const)
+    into[key] += from[key]
+  if (from.oldestPending && (!into.oldestPending || from.oldestPending < into.oldestPending))
+    into.oldestPending = from.oldestPending
+  into.name = newName
+  into.updatedAt = Date.now()
+  db.accounts = db.accounts.filter(a => a.id !== from.id)
+  // Both ledgers change whole: they load again once the merge is saved.
+  for (const ledger of [
+    ...ledgersOf(from.id),
+    ...ledgersOf(into.id),
+  ])
+    ledgers.delete(ledger.key)
+  enqueue(into.id, () => write('POST', `/accounts/${from.id}/merge`, body))
+  return into
 }
 
 // Records

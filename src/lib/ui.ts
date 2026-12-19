@@ -17,7 +17,17 @@ export const ui = reactive({
   sidebarHidden: useLocalStorage('account-records:sidebar-hidden', false),
   /** Open over the page, where it is not kept beside it. */
   sidebarOver: false,
+  /** Accounts opened lately, of every book, the latest first. */
+  recentAccounts: useLocalStorage<string[]>('account-records:recent-accounts', []),
 })
+
+/** Notes that an account was opened, for the list of recent ones. */
+export function rememberAccount(id: string): void {
+  ui.recentAccounts = [
+    id,
+    ...ui.recentAccounts.filter(other => other !== id),
+  ].slice(0, 20)
+}
 
 /** The sidebar sits beside the page, rather than sliding over it when asked for. */
 export const sidebarDocked = computed(() => roomForSidebar.value && !ui.sidebarHidden)
