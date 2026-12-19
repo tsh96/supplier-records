@@ -583,16 +583,26 @@ export function mergeTarget(firstId: string, secondId: string): AccountSummary |
 }
 
 /**
- * Makes two accounts of a book one, named `name`: the records of the one with
- * fewer move to the other, so the server writes as little as it can, and the
- * first is deleted. Returns the account that is left.
+ * The third account of the book whose name stops the account left by merging
+ * these two from taking `name`, as the server would refuse it. The account that
+ * stays may always keep its own name, even one that was shared before.
  */
-export function mergeAccounts(firstId: string, secondId: string, name: string): AccountSummary | undefined {
+export function mergeNameTakenBy(firstId: string, secondId: string, name: string): AccountSummary | undefined {
   const into = mergeTarget(firstId, secondId)
-  const from = accountById.value.get(into?.id === firstId
-    ? secondId
-    : firstId)
-  if (!into || !from)
+  if (!into || cleanName(name) === into.name)
+    return undefined
+  const wanted = nameKey(name)
+  return db.accounts.find(a => a.book === into.book && a.id !== firstId && a.id !== secondId && nameKey(a.name) === wanted)
+}
+
+/**
+ * Makes two accounts of a book one, named `name`: the records of `fromId` move
+ * to `intoId` and `fromId` is deleted. Returns the account that is left.
+ */
+export function mergeAccounts(fromId: string, intoId: string, name: string): AccountSummary | undefined {
+  const from = accountById.value.get(fromId)
+  const into = accountById.value.get(intoId)
+  if (!from || !into || from === into || from.book !== into.book)
     return undefined
   const newName = cleanName(name)
   const body = newName === into.name

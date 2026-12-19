@@ -334,13 +334,17 @@ const mergeOpen = ref(false)
 
 async function merge(otherId: string, name: string): Promise<void> {
   const shownId = props.id
+  // Decided once: the record counts may change while the page moves.
   const kept = mergeTarget(shownId, otherId)
   if (!kept)
     return
+  const goneId = kept.id === shownId
+    ? otherId
+    : shownId
   // To the account that stays first, so this page never shows one that is gone.
   if (kept.id !== shownId)
     await router.push(accountPath(kept))
-  if (!mergeAccounts(shownId, otherId, name))
+  if (!mergeAccounts(goneId, kept.id, name))
     return
   ledger.value = openLedger(kept.id, scope.value)
   toast(`Merged into ${name}`)

@@ -95,13 +95,25 @@ function onKeydown(event: KeyboardEvent): void {
 }
 
 const onMac = /Mac|iPhone|iPad/.test(navigator.platform)
+
+/** Whether the field can take the keys now: shown, and not behind a dialog or the sliding sidebar. */
+function reachable(field: HTMLInputElement): boolean {
+  return field.getClientRects().length > 0
+    && !field.closest('[inert]')
+    && !document.querySelector('dialog[open]')
+}
+
 if (props.shortcut) {
   useEventListener(document, 'keydown', (event: KeyboardEvent) => {
-    if (event.key.toLowerCase() === 'k' && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey) {
-      event.preventDefault()
-      input.value?.focus()
-      input.value?.select()
-    }
+    const field = input.value
+    if (event.key.toLowerCase() !== 'k' || !(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey)
+      return
+    // Otherwise the keys keep doing what the browser does with them.
+    if (!field || !reachable(field))
+      return
+    event.preventDefault()
+    field.focus()
+    field.select()
   })
 }
 

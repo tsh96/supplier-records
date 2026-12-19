@@ -464,6 +464,10 @@ const MOVED_TOTALS = [
   'cheque_count',
 ]
 
+// Every statement that changes `fromId` waits for `intoId` to be there when
+// the batch runs, as another device may delete it after mergeAccounts has checked.
+const INTO_EXISTS = 'EXISTS (SELECT 1 FROM accounts WHERE id = ?2)'
+
 /**
  * Puts every record of account `fromId` into account `intoId` of the same
  * book and deletes `fromId`; `intoId` then takes `name`, when given. Totals
@@ -493,13 +497,13 @@ export async function mergeAccounts(db: D1Database, fromId: string, intoId: stri
 
   const now = Date.now()
   const statements = [
-    db.prepare('UPDATE meta SET merge_from = ?1, merge_into = ?2 WHERE id = 1').bind(fromId, intoId),
+    db.prepare(`UPDATE meta SET merge_from = ?1, merge_into = ?2 WHERE id = 1 AND ${INTO_EXISTS}`).bind(fromId, intoId),
     db.prepare(`INSERT INTO account_months (account_id, month, book, invoiced, invoice_count, paid, cheque_count)
-      SELECT ?2, month, book, invoiced, invoice_count, paid, cheque_count FROM account_months WHERE account_id = ?1
+      SELECT ?2, month, book, invoiced, invoice_count, paid, cheque_count FROM account_months WHERE account_id = ?1 AND ${INTO_EXISTS}
       ON CONFLICT (account_id, month) DO UPDATE SET invoiced = invoiced + excluded.invoiced,
         invoice_count = invoice_count + excluded.invoice_count, paid = paid + excluded.paid,
         cheque_count = cheque_count + excluded.cheque_count`).bind(fromId, intoId),
-    db.prepare('DELETE FROM account_months WHERE account_id = ?1').bind(fromId),
+    db.prepare(`DELETE FROM account_months WHERE account_id = ?1 AND ${INTO_EXISTS}`).bind(fromId, intoId),
     db.prepare(`UPDATE accounts SET
       ${MOVED_TOTALS.map(column => `${column} = accounts.${column} + f.${column}`).join(',\n      ')},
       oldest_pending = CASE WHEN f.oldest_pending IS NOT NULL
@@ -508,10 +512,10 @@ export async function mergeAccounts(db: D1Database, fromId: string, intoId: stri
       updated_at = ?3
     FROM (SELECT * FROM accounts WHERE id = ?1) AS f
     WHERE accounts.id = ?2`).bind(fromId, intoId, now),
-    db.prepare('UPDATE records SET account_id = ?2 WHERE account_id = ?1').bind(fromId, intoId),
+    db.prepare(`UPDATE records SET account_id = ?2 WHERE account_id = ?1 AND ${INTO_EXISTS}`).bind(fromId, intoId),
     db.prepare('UPDATE meta SET merge_from = NULL, merge_into = NULL WHERE id = 1'),
     // Its records and months are with the other account now, so the delete trigger finds nothing to take.
-    db.prepare('DELETE FROM accounts WHERE id = ?1').bind(fromId),
+    db.prepare(`DELETE FROM accounts WHERE id = ?1 AND ${INTO_EXISTS}`).bind(fromId, intoId),
   ]
   // After the delete, so the name of the account merged away is free to take.
   if (rename)
@@ -519,6 +523,8 @@ export async function mergeAccounts(db: D1Database, fromId: string, intoId: stri
   statements.push(db.prepare(`UPDATE accounts SET revision = (${META_REVISION}) WHERE id = ?1`).bind(intoId))
   try {
     const { result } = await framed(db, intoId, into.book, statements, [])
+    if (!result.account)
+      throw new HttpError(404, 'The account to merge into no longer exists.')
     return result
   }
   catch (error) {

@@ -212,6 +212,52 @@ describe('summaries kept by triggers', () => {
     await expect(DB.prepare(`UPDATE records SET account_id = 'm-4' WHERE id = 'm-r0'`).run()).rejects.toThrow('cannot move to another account')
   })
 
+  it('leaves both accounts alone when the one merged into is deleted meanwhile', async () => {
+    for (const id of ['r-1', 'r-2'])
+      await db.createAccount(DB, { id, book: 'customer', name: `Race ${id}` })
+    for (const [i, accountId] of ['r-1', 'r-2', 'r-2'].entries()) {
+      await db.createRecord(DB, {
+        id: `r-r${i}`,
+        accountId,
+        invoiceDate: '2025-01-15',
+        invoiceNo: '',
+        invoiceAmount: 100,
+        chequeDate: null,
+        chequeNo: '',
+        chequeAmount: 0,
+        remark: '',
+      })
+    }
+    // Another device deletes r-1 after the merge has read both accounts and before its batch runs.
+    const racing = new Proxy(DB, {
+      get(target, key) {
+        if (key === 'batch') {
+          return async (statements: D1PreparedStatement[]) => {
+            await db.deleteAccount(DB, 'r-1')
+            return target.batch(statements)
+          }
+        }
+        const value = Reflect.get(target, key)
+        return typeof value === 'function'
+          ? value.bind(target)
+          : value
+      },
+    })
+
+    await expect(db.mergeAccounts(racing, 'r-2', 'r-1', null)).rejects.toMatchObject({ status: 404 })
+    const left = await DB.prepare(`SELECT (SELECT COUNT(*) FROM accounts WHERE id = 'r-2') AS account,
+      (SELECT COUNT(*) FROM records WHERE account_id = 'r-2') AS records,
+      (SELECT COUNT(*) FROM records WHERE id LIKE 'r-r%' AND account_id NOT IN (SELECT id FROM accounts)) AS orphans,
+      (SELECT merge_from IS NULL AND merge_into IS NULL FROM meta) AS cleared`).first()
+    expect(left).toEqual({
+      account: 1,
+      records: 2,
+      orphans: 0,
+      cleared: 1,
+    })
+    await expectSummariesMatchRecords()
+  })
+
   it('moves revisions forward on every change', async () => {
     const before = (await db.listAccounts(DB, null)).revision
     const created = await db.createAccount(DB, { id: 's-rev', book: 'government', name: 'Revisions' })
