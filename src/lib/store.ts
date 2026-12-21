@@ -19,6 +19,7 @@ import type { Book } from '../../shared/books.ts'
 import type { AccountsResponse, AccountSummary, LedgerPage, LedgerRecord, LedgerScope, MonthTotals, RecordFields, WriteResult } from '../../shared/types.ts'
 import { computed, reactive } from 'vue'
 import { BOOKS } from '../../shared/books.ts'
+import { newId } from '../../shared/ids.ts'
 import { cleanName, nameKey } from '../../shared/names.ts'
 import { emptyRecordFields, RECORD_FIELD_KEYS } from '../../shared/types.ts'
 import { api, ApiError } from './api.ts'
@@ -530,7 +531,7 @@ export function findAccountByName(book: Book, name: string, exceptId?: string): 
 export function createAccount(book: Book, name: string): AccountSummary {
   const now = Date.now()
   const account: AccountSummary = {
-    id: crypto.randomUUID(),
+    id: newId(),
     book,
     name: cleanName(name),
     createdAt: now,
@@ -657,7 +658,7 @@ function insertLocally(record: LedgerRecord): void {
 export function addRecord(accountId: string, fields: Partial<RecordFields> = {}): LedgerRecord {
   const now = Date.now()
   const record: LedgerRecord = {
-    id: crypto.randomUUID(),
+    id: newId(),
     accountId,
     ...emptyRecordFields(),
     ...fields,

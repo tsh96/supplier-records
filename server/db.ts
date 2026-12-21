@@ -384,7 +384,7 @@ async function summary(db: D1Database, id: string): Promise<AccountSummary | nul
  * The name of another account in `book` that `name` would repeat, whatever
  * the case, spacing and punctuation; null when it is free.
  */
-async function nameInUse(db: D1Database, book: Book, name: string, except: string[]): Promise<string | null> {
+export async function nameInUse(db: D1Database, book: Book, name: string, except: string[]): Promise<string | null> {
   const key = nameKey(name)
   const { results } = await db.prepare('SELECT id, name FROM accounts WHERE book = ?1').bind(book).all<Named>()
   return results.find(account => !except.includes(account.id) && nameKey(account.name) === key)?.name ?? null
@@ -419,17 +419,39 @@ export async function createAccount(db: D1Database, input: { id: string, book: B
   }
 }
 
+/**
+ * Keeps `oldName` as another name of the account, so the assistant still
+ * finds it by the name on older paper, and drops the other name `newName`
+ * if it had it, as that is its own name now.
+ */
+function keepOldName(db: D1Database, id: string, oldName: string, newName: string, source: 'rename' | 'merge', now: number): D1PreparedStatement[] {
+  const oldKey = nameKey(oldName)
+  const newKey = nameKey(newName)
+  const statements = [
+    db.prepare('DELETE FROM account_aliases WHERE account_id = ?1 AND alias_key = ?2').bind(id, newKey),
+  ]
+  if (oldKey !== newKey) {
+    statements.push(db.prepare(`INSERT OR IGNORE INTO account_aliases (id, account_id, alias, alias_key, source, created_at)
+      VALUES (?1, ?2, ?3, ?4, ?5, ?6)`).bind(crypto.randomUUID(), id, oldName, oldKey, source, now))
+  }
+  return statements
+}
+
 export async function renameAccount(db: D1Database, id: string, name: string): Promise<WriteResult> {
-  const account = await db.prepare('SELECT book FROM accounts WHERE id = ?1').bind(id).first<{ book: Book }>()
+  const account = await db.prepare('SELECT book, name FROM accounts WHERE id = ?1').bind(id).first<{ book: Book, name: string }>()
   if (!account)
     throw new HttpError(404, 'Account not found.')
   const existing = await nameInUse(db, account.book, name, [id])
   if (existing)
     throw nameTaken(account.book, existing)
+  const now = Date.now()
   let result: WriteResult
   try {
     ({ result } = await framed(db, id, account.book, [
-      db.prepare('UPDATE accounts SET name = ?1, updated_at = ?2 WHERE id = ?3').bind(name, Date.now(), id),
+      db.prepare('UPDATE accounts SET name = ?1, updated_at = ?2 WHERE id = ?3').bind(name, now, id),
+      ...(account.name === name
+        ? []
+        : keepOldName(db, id, account.name, name, 'rename', now)),
     ], []))
   }
   catch (error) {
@@ -450,6 +472,7 @@ export async function deleteAccount(db: D1Database, id: string): Promise<WriteRe
   // The delete trigger removes the records and takes the account out of the month totals.
   const { result } = await framed(db, id, account.book, [
     db.prepare('DELETE FROM accounts WHERE id = ?1').bind(id),
+    db.prepare('DELETE FROM account_aliases WHERE account_id = ?1').bind(id),
   ], null)
   return result
 }
@@ -513,6 +536,9 @@ export async function mergeAccounts(db: D1Database, fromId: string, intoId: stri
     FROM (SELECT * FROM accounts WHERE id = ?1) AS f
     WHERE accounts.id = ?2`).bind(fromId, intoId, now),
     db.prepare(`UPDATE records SET account_id = ?2 WHERE account_id = ?1 AND ${INTO_EXISTS}`).bind(fromId, intoId),
+    // The names of the account merged away find the one kept from now on.
+    db.prepare(`UPDATE OR IGNORE account_aliases SET account_id = ?2 WHERE account_id = ?1 AND ${INTO_EXISTS}`).bind(fromId, intoId),
+    db.prepare(`DELETE FROM account_aliases WHERE account_id = ?1 AND ${INTO_EXISTS}`).bind(fromId, intoId),
     db.prepare('UPDATE meta SET merge_from = NULL, merge_into = NULL WHERE id = 1'),
     // Its records and months are with the other account now, so the delete trigger finds nothing to take.
     db.prepare(`DELETE FROM accounts WHERE id = ?1 AND ${INTO_EXISTS}`).bind(fromId, intoId),
@@ -520,6 +546,12 @@ export async function mergeAccounts(db: D1Database, fromId: string, intoId: stri
   // After the delete, so the name of the account merged away is free to take.
   if (rename)
     statements.push(db.prepare('UPDATE accounts SET name = ?1, updated_at = ?2 WHERE id = ?3').bind(name, now, intoId))
+  const kept = rename
+    ? name
+    : into.name
+  statements.push(...keepOldName(db, intoId, from.name, kept, 'merge', now))
+  if (rename)
+    statements.push(...keepOldName(db, intoId, into.name, kept, 'merge', now))
   statements.push(db.prepare(`UPDATE accounts SET revision = (${META_REVISION}) WHERE id = ?1`).bind(intoId))
   try {
     const { result } = await framed(db, intoId, into.book, statements, [])

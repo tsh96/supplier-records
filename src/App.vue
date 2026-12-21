@@ -32,6 +32,15 @@ const sidebarLayout = computed(() => {
   return 'md:hidden'
 })
 
+/** The sidebar says what is being saved; without it on screen, a small pill does. */
+const syncPill = computed(() => {
+  if (!session.ready || session.auth === 'signed-out')
+    return false
+  return md.value
+    ? !sidebarDocked.value && !sidebarOver.value
+    : !isHome.value
+})
+
 /** The button that opened the sidebar, given focus back when it closes. */
 let opener: HTMLElement | null = null
 watch(sidebarOver, (over) => {
@@ -123,6 +132,6 @@ function onAccountCreated(account: Account): void {
   <RouteProgress />
   <AccountDialog v-model:open="ui.newAccountOpen" :book="currentBook()" @saved="onAccountCreated" />
   <ConfirmDialog />
-  <ToastHost :sync-pill="session.ready && !isHome" />
+  <ToastHost :sync-pill="syncPill" />
   <OverflowTip />
 </template>

@@ -9,6 +9,7 @@ import IconPanelLeftClose from '~icons/lucide/panel-left-close'
 import IconPlus from '~icons/lucide/plus'
 import IconSearch from '~icons/lucide/search'
 import IconSettings from '~icons/lucide/settings'
+import IconAssistant from '~icons/lucide/sparkles'
 import { accountPath, bookPath, currentBook } from '~/lib/books.ts'
 import { plural } from '~/lib/format.ts'
 import { useProgressive } from '~/lib/progressive.ts'
@@ -115,6 +116,9 @@ const version = __APP_VERSION__
       </RouterLink>
       <RouterLink :to="bookPath(book, 'statistics')" class="nav-link">
         <IconChart class="size-4 opacity-70" /> Statistics
+      </RouterLink>
+      <RouterLink to="/assistant" class="nav-link">
+        <IconAssistant class="size-4 opacity-70" /> Assistant
       </RouterLink>
       <RouterLink to="/settings" class="nav-link">
         <IconSettings class="size-4 opacity-70" /> Settings

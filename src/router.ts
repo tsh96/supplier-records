@@ -1,6 +1,7 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { BOOK_INFO, bookOfSlug, BOOKS } from '../shared/books.ts'
 import { bookPath, currentBook } from './lib/books.ts'
+import { markTold } from './lib/errors.ts'
 import { toast } from './lib/toast.ts'
 import { ui } from './lib/ui.ts'
 import HomeView from './views/HomeView.vue'
@@ -18,6 +19,22 @@ export const router = createRouter({
       path: '/settings',
       name: 'settings',
       component: () => import('./views/SettingsView.vue'),
+    },
+    {
+      path: '/assistant',
+      name: 'assistant',
+      component: () => import('./views/AssistantView.vue'),
+    },
+    {
+      path: '/assistant/changes/:id',
+      name: 'assistant-changes',
+      component: () => import('./views/AssistantChangesView.vue'),
+      props: route => ({ id: route.params.id }),
+    },
+    {
+      path: '/assistant/memory',
+      name: 'assistant-memory',
+      component: () => import('./views/AssistantMemoryView.vue'),
     },
     // Each book has the same pages: /suppliers, /customers/pending, /gov/<id>…
     {
@@ -57,6 +74,7 @@ router.afterEach((to) => {
 })
 
 // A page's code failed to download, offline or after a new version went live.
-router.onError(() => {
+router.onError((error) => {
+  markTold(error)
   toast('Could not open this page. Check the connection and try again.', { tone: 'error' })
 })

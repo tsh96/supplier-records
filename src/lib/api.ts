@@ -14,18 +14,22 @@ export class ApiError extends Error {
   }
 }
 
-export async function api<T = void>(method: string, path: string, body?: unknown, init: RequestInit = {}): Promise<T> {
+/** Sends a request to the API; a body is sent as JSON, or as it is when it is form data. */
+export async function request(method: string, path: string, body?: unknown, init: RequestInit = {}): Promise<Response> {
+  const form = body instanceof FormData
   let response: Response
   try {
     response = await fetch(`/api${path}`, {
       method,
       credentials: 'same-origin',
-      headers: body === undefined
+      headers: body === undefined || form
         ? undefined
         : { 'content-type': 'application/json' },
       body: body === undefined
         ? undefined
-        : JSON.stringify(body),
+        : form
+          ? body
+          : JSON.stringify(body),
       ...init,
     })
   }
@@ -36,6 +40,11 @@ export async function api<T = void>(method: string, path: string, body?: unknown
     const data = await response.json().catch(() => null) as { error?: string } | null
     throw new ApiError(response.status, data?.error ?? `Request failed (${response.status}).`)
   }
+  return response
+}
+
+export async function api<T = void>(method: string, path: string, body?: unknown, init: RequestInit = {}): Promise<T> {
+  const response = await request(method, path, body, init)
   if (response.status === 204)
     return undefined as T
   return await response.json() as T

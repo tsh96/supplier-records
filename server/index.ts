@@ -1,12 +1,18 @@
+import type { TurnEvent } from '../shared/agent.ts'
+import { applyList, cancelList, getList } from './agent/changes.ts'
+import { addImage, addNotice, beginTurn, chatView, createChat, imagePreview, recentChats } from './agent/chat.ts'
+import * as memory from './agent/memory.ts'
+import { anthropicModel } from './agent/model.ts'
 import { authenticate, clearedSessionCookie, sessionCookie, tokenMatches, tokenProblem } from './auth.ts'
 import * as db from './db.ts'
 import { errorResponse, HttpError, json, noContent, readJson } from './http.ts'
-import { accountCreate, accountMerge, accountUpdate, bookParam, importAccounts, importCommit, importRecords, importStart, ledgerScope, parse, pendingAccounts, recordCreate, recordPatch, statsQuery } from './schema.ts'
+import { accountCreate, accountMerge, accountUpdate, bookParam, changeApproval, importAccounts, importCommit, importRecords, importStart, ledgerScope, noteCreate, noteUpdate, parse, pendingAccounts, recordCreate, recordPatch, statsQuery, turnInput } from './schema.ts'
 
 interface Context {
   request: Request
   url: URL
   env: Env
+  ctx: ExecutionContext
   params: Record<string, string>
 }
 
@@ -158,7 +164,113 @@ route('DELETE', '/import/:id', async ({ env, params }) => {
   return noContent()
 })
 
-async function handleApi(request: Request, env: Env): Promise<Response> {
+// The assistant
+
+route('GET', '/agent/chats', async ({ env }) => json({ chats: await recentChats(env.DB) }))
+
+route('POST', '/agent/chats', async ({ env }) => json(await createChat(env.DB), { status: 201 }))
+
+route('GET', '/agent/chats/:id', async ({ env, params }) => json(await chatView(env.DB, params.id!)))
+
+/** A photo for the next message: the photo itself, a small copy to show, and its size. */
+route('POST', '/agent/chats/:id/images', async ({ request, env, params }) => {
+  let form: FormData
+  try {
+    form = await request.formData()
+  }
+  catch {
+    throw new HttpError(400, 'Expected the photo as form data.')
+  }
+  return json(await addImage(env.DB, anthropicModel(env), params.id!, form), { status: 201 })
+})
+
+route('GET', '/agent/images/:id', async ({ env, params }) => new Response(await imagePreview(env.DB, params.id!), {
+  headers: { 'content-type': 'image/jpeg', 'cache-control': 'private, max-age=31536000, immutable' },
+}))
+
+/**
+ * Runs a turn, sending its events as lines of JSON. The turn carries on if
+ * the phone drops the connection, and the chat shows where it got to.
+ */
+route('POST', '/agent/chats/:id/turn', async ({ request, env, ctx, params }) => {
+  const input = parse(turnInput, await readJson(request))
+  const turn = await beginTurn(env.DB, anthropicModel(env), params.id!, input)
+  const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>()
+  const writer = writable.getWriter()
+  const encoder = new TextEncoder()
+  let open = true
+  const emit = (event: TurnEvent): void => {
+    if (open)
+      writer.write(encoder.encode(`${JSON.stringify(event)}\n`)).catch(() => (open = false))
+  }
+  ctx.waitUntil(turn.run(emit)
+    .catch((error: unknown) => {
+      console.error(error)
+      emit({
+        type: 'error',
+        message: error instanceof HttpError
+          ? error.message
+          : 'Something went wrong on the server. Tap Continue to try again.',
+      })
+    })
+    .finally(() => {
+      emit({ type: 'done' })
+      return writer.close().catch(() => {})
+    }))
+  return new Response(readable, {
+    headers: { 'content-type': 'application/x-ndjson; charset=utf-8', 'cache-control': 'no-store' },
+  })
+})
+
+route('GET', '/agent/changes/:id', async ({ env, params }) => json(await getList(env.DB, params.id!)))
+
+route('POST', '/agent/changes/:id/apply', async ({ request, env, params }) => {
+  const approval = parse(changeApproval, await readJson(request))
+  const { list, notice } = await applyList(env.DB, params.id!, approval)
+  await addNotice(env.DB, list.chatId, notice)
+  return json(list)
+})
+
+route('POST', '/agent/changes/:id/cancel', async ({ env, params }) => {
+  const { list, notice } = await cancelList(env.DB, params.id!)
+  await addNotice(env.DB, list.chatId, notice)
+  return json(list)
+})
+
+const byUser: memory.Actor = { actor: 'user' }
+
+route('GET', '/agent/memory', async ({ env }) => json(await memory.memoryView(env.DB)))
+
+route('POST', '/agent/memory/notes', async ({ request, env }) => {
+  const input = parse(noteCreate, await readJson(request))
+  await memory.addNote(env.DB, byUser, { ...input, basis: '' })
+  return json(await memory.memoryView(env.DB), { status: 201 })
+})
+
+route('PATCH', '/agent/memory/notes/:id', async ({ request, env, params }) => {
+  await memory.editNote(env.DB, byUser, params.id!, parse(noteUpdate, await readJson(request)))
+  return json(await memory.memoryView(env.DB))
+})
+
+route('DELETE', '/agent/memory/notes/:id', async ({ env, params }) => {
+  await memory.deleteNote(env.DB, params.id!)
+  return json(await memory.memoryView(env.DB))
+})
+
+route('DELETE', '/agent/memory/aliases/:id', async ({ env, params }) => {
+  await memory.removeAlias(env.DB, byUser, { id: params.id! })
+  return json(await memory.memoryView(env.DB))
+})
+
+route('POST', '/agent/memory/log/:id/undo', async ({ env, params }) => {
+  const id = Number(params.id)
+  if (!Number.isSafeInteger(id))
+    throw new HttpError(404, 'Nothing to undo.')
+  await memory.undo(env.DB, id)
+  return json(await memory.memoryView(env.DB))
+})
+
+async function handleApi(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const url = new URL(request.url)
   const matches = routes.filter(r => r.pattern.test(url))
   if (matches.length === 0)
@@ -190,6 +302,7 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
     request,
     url,
     env,
+    ctx,
     params: params as Record<string, string>,
   })
   if (renew)
@@ -211,9 +324,9 @@ function missingSchemaMessage(request: Request): string {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     try {
-      return await handleApi(request, env)
+      return await handleApi(request, env, ctx)
     }
     catch (error) {
       if (error instanceof HttpError)

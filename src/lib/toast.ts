@@ -10,7 +10,8 @@ export interface Toast {
 export const toasts = reactive<Toast[]>([])
 let nextId = 1
 
-export function toast(message: string, options: Partial<Omit<Toast, 'id' | 'message'>> & { duration?: number } = {}): void {
+/** Shows a message for a while, and returns its id so it can be dismissed sooner. */
+export function toast(message: string, options: Partial<Omit<Toast, 'id' | 'message'>> & { duration?: number } = {}): number {
   const id = nextId++
   const { duration = options.action ? 6000 : 3500, ...rest } = options
   toasts.push({
@@ -22,6 +23,7 @@ export function toast(message: string, options: Partial<Omit<Toast, 'id' | 'mess
   if (toasts.length > 3)
     toasts.shift()
   setTimeout(dismissToast, duration, id)
+  return id
 }
 
 export function dismissToast(id: number): void {

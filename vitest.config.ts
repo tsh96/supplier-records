@@ -20,6 +20,8 @@ export default defineConfig({
             miniflare: {
               bindings: {
                 AUTH_TOKEN: 'test-token-0123456789',
+                // Tests stand a fake model in for Claude; without a key the assistant's routes answer 503.
+                ANTHROPIC_API_KEY: '',
                 TEST_MIGRATIONS: await readD1Migrations(fileURLToPath(new URL('./migrations', import.meta.url))),
               },
             },

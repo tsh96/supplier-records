@@ -1,16 +1,39 @@
 <script setup lang="ts">
+import { onMounted, useTemplateRef, watch } from 'vue'
 import IconCheck from '~icons/lucide/circle-check'
 import IconAlert from '~icons/lucide/circle-exclamation-point'
 import IconX from '~icons/lucide/x'
 import { dismissToast, toasts } from '~/lib/toast.ts'
 import SyncPill from './SyncPill.vue'
 
-/** Show saving and offline states here, for screens without the sidebar. */
+/** Show saving and offline states here, while the sidebar that has them is not on screen. */
 defineProps<{ syncPill?: boolean }>()
+
+const host = useTemplateRef<HTMLElement>('host')
+
+/**
+ * Puts the messages above everything on the page. An open dialog covers
+ * whatever was there before it, so each new message comes to the front again.
+ */
+function raise(): void {
+  const element = host.value
+  // Older browsers have no popovers; there the messages show as part of the page.
+  if (!element?.showPopover)
+    return
+  if (element.matches(':popover-open'))
+    element.hidePopover()
+  element.showPopover()
+}
+
+onMounted(raise)
+watch(() => toasts.at(-1)?.id, (id) => {
+  if (id !== undefined)
+    raise()
+}, { flush: 'post' })
 </script>
 
 <template>
-  <div class="pointer-events-none fixed inset-x-0 bottom-0 z-50 flex flex-col items-center gap-2 px-4 pb-[max(1rem,env(safe-area-inset-bottom))]" aria-live="polite">
+  <div ref="host" popover="manual" class="pointer-events-none fixed inset-x-0 top-auto bottom-0 z-50 flex h-auto w-full flex-col items-center gap-2 overflow-visible bg-transparent px-4 pb-[max(1rem,env(safe-area-inset-bottom))]" aria-live="polite">
     <TransitionGroup
       enter-from-class="translate-y-2 opacity-0"
       leave-to-class="opacity-0"

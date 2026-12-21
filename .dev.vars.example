@@ -1,3 +1,7 @@
 # Copy to .dev.vars for local development. Use any value of 16+ characters.
 # Production uses its own secret: see README "Deploy".
 AUTH_TOKEN=local-dev-token-change-me
+
+# The assistant's Claude API key, from https://platform.claude.com (README, "Assistant").
+# Without it the rest of the app works, and the assistant says it is not set up.
+ANTHROPIC_API_KEY=

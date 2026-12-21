@@ -16,7 +16,7 @@ const open = computed({
   <BaseDialog v-model:open="open" size="sm" :title="confirmState.options.title" :description="confirmState.options.message">
     <template #footer>
       <button type="button" class="btn btn-secondary" @click="settleConfirm(false)">
-        Cancel
+        {{ confirmState.options.cancelLabel ?? 'Cancel' }}
       </button>
       <button
         type="button"

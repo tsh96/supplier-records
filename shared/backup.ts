@@ -7,6 +7,7 @@ import type { Book } from './books.ts'
 import type { Account, BackupFile, LedgerRecord, Snapshot } from './types.ts'
 import { BOOK_INFO, BOOKS, isBook } from './books.ts'
 import { isValidDate, localDateString } from './dates.ts'
+import { newId as randomId } from './ids.ts'
 import { toCents } from './money.ts'
 
 export type BackupKind = 'v3' | 'v2' | 'legacy-suppliers' | 'legacy-customers'
@@ -112,7 +113,7 @@ export function inBook(snapshot: Snapshot, book: Book): Snapshot {
  */
 export function convertLegacyBackup(accounts: unknown[], book: Book, options: ParseOptions = {}): Pick<ParsedBackup, 'snapshot' | 'warnings'> {
   const now = options.now ?? Date.now()
-  const newId = options.newId ?? (() => crypto.randomUUID())
+  const newId = options.newId ?? randomId
   const one = BOOK_INFO[book].one
   const warnings: string[] = []
   const converted: Account[] = []

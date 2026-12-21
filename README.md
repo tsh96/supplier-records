@@ -112,6 +112,37 @@ pnpm db:migrate:remote
 pnpm cf workers secrets update AUTH_TOKEN --worker account-records
 ```
 
+## 账本助手
+
+侧边栏的 **Assistant** 打开账本助手：用文字或照片（比如手写账本的一页）告诉它要录什么、查什么、改什么。它会自己判断是哪本账、哪个账户，拿不准就问你（点选回答）。要改的东西整理成一份清单，你在清单里勾选、改正没把握的地方，确认后才保存。它可以新建账户、改名、合并、新增和修改记录，但不能删除任何账户或记录。
+
+它把从你这里学到的写法和简称记在 **Memory** 页（聊天页右上角）：可以随时改、删或撤销。账户改名或合并后，旧名字会自动留作别名，方便它认出照片上的旧写法。
+
+### 设置
+
+助手用 Claude API（默认模型 `claude-haiku-5-5`，在 `cloudflare.config.ts` 的 `AGENT_MODEL` 里改）。需要在 [Claude Console](https://platform.claude.com) 建一个 API key。没有 key 时其他功能照常，助手会提示 “The assistant isn't set up yet”。
+
+本地：把 key 写进 `.dev.vars` 的 `ANTHROPIC_API_KEY=`，再重新运行 `pnpm dev`。
+
+线上（会提示你粘贴 key）：
+
+```bash
+pnpm cf workers secrets update ANTHROPIC_API_KEY --worker account-records
+```
+
+助手用到的表在 `migrations/0003_assistant.sql`，部署前先在线上数据库应用它：
+
+```bash
+pnpm db:migrate:remote
+```
+
+### 需要知道的
+
+- 聊天内容和照片会发送给 Anthropic 的 API。照片在那边保存 90 天，之后助手看不到原图，但聊天里的缩略图还在。
+- 费用按 Claude Console 的用量计费：Haiku 5.5 每 100 万输入 token 0.10 美元，输出 0.50 美元（2026 年 11 月的价格，以官网为准）。
+- 关掉页面后，正在进行的回复还会继续约 30 秒；更长的话，回来时点 **Continue**。
+- Workers 免费版每次请求的 CPU 时间是 10 ms，等 Claude 回复的时间不算在内。如果 `pnpm cf workers tail account-records` 里出现 CPU 超限的错误，需要升级到 Workers Paid。
+
 ## 一次性数据迁移：旧版 → 新版
 
 旧版（GitHub Pages 上的 Supplier Records、Customer Records 和它的 Gov 页面）把数据存放在**浏览器的 localStorage** 里：每台设备、每个浏览器各有一份，彼此不同步。迁移就是把每个旧版各导出一份，再分别导入新版对应的账本。三个旧版要导入三次，每次只替换一个账本，其他账本不受影响。
@@ -122,7 +153,7 @@ pnpm cf workers secrets update AUTH_TOKEN --worker account-records
 
    如果在几台设备上都用过，请每台都导出一份，然后选数据最完整的那份导入（导入会替换整个账本，不会合并）。
 2. 在每个旧版的统计页面记下核对用的数字：发票总额和支票总额（全部时间）。
-3. 按上一节完成部署。
+3. 按“首次部署到 Cloudflare”一节完成部署。
 4. 在**时区与当初录入时相同**的设备上（例如马来西亚，UTC+8）打开新版并登录，进入 **Settings → Import or migrate → Choose file**，选择一个文件。旧版的日期是按设备时区保存的时间戳，所以要在同一时区转换。
 5. 预览会显示文件类型、要导入的账本（**Import into**）、账户数、记录数、发票总额、已付总额、日期范围，以及需要注意的问题（例如重名）。供应商文件默认导入 Suppliers，客户文件默认导入 Customers；**Gov 页面的文件要手动选 Government**。核对无误后点击 **Replace … with this file** 并确认。按钮上会显示进度，完成前请保持页面打开。
 6. 对另外两个文件重复第 4、5 步。
@@ -151,6 +182,7 @@ pnpm cf workers secrets update AUTH_TOKEN --worker account-records
 src/          前端：views/ 页面，components/ 组件，lib/ 同步（store）、按需查询（queries）、
               备份导入导出（transfer）、分段渲染（progressive）和格式化
 server/       Worker：路由、认证、校验（zod）、D1 读写
+server/agent/ 账本助手：对话循环、工具、改动清单、记忆、调用 Claude
 shared/       前后端共用：类型、金额、日期、备份格式与旧版转换
 migrations/   D1 表结构，以及维护汇总的触发器
 test/unit/    共用逻辑的单元测试

@@ -23,6 +23,10 @@ export default defineConfig({
       }),
       // The single sign-in token. Locally it comes from .dev.vars.
       AUTH_TOKEN: bindings.secret(),
+      // The assistant's Claude API key (README, "Assistant"). Locally it comes from .dev.vars.
+      ANTHROPIC_API_KEY: bindings.secret(),
+      // The Claude model the assistant runs on.
+      AGENT_MODEL: bindings.text('claude-haiku-5-5'),
     },
   },
 })

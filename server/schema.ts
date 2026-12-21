@@ -1,6 +1,7 @@
 import type { Book } from '../shared/books.ts'
 import type { LedgerScope } from '../shared/types.ts'
 import { z } from 'zod'
+import { MAX_IMAGES } from '../shared/agent.ts'
 import { BOOKS, isBook } from '../shared/books.ts'
 import { isValidDate } from '../shared/dates.ts'
 import { cleanName } from '../shared/names.ts'
@@ -149,3 +150,30 @@ export function parse<T extends z.ZodType>(schema: T, data: unknown): z.infer<T>
     : ''
   throw new HttpError(400, `${path}${issue?.message ?? 'Invalid request.'}`)
 }
+
+// The assistant
+
+export const turnInput = z.object({
+  text: z.string().max(8000).default(''),
+  images: z.array(id).max(MAX_IMAGES).default([]),
+  choices: z.array(z.string().max(200)).max(10).optional(),
+  resume: z.boolean().optional(),
+})
+
+/** The changes of a list the user leaves out, and the fields they corrected. */
+export const changeApproval = z.object({
+  skip: z.array(z.string().max(20)).max(400).default([]),
+  edits: z.record(z.string().max(20), z.object(recordFields).partial()).default({}),
+})
+
+const noteScope = z.enum(['all', ...BOOKS])
+const noteText = z.string().trim().min(1, 'A note needs some text.').max(500)
+
+export const noteCreate = z.object({
+  text: noteText,
+  scope: noteScope.default('all'),
+})
+export const noteUpdate = z.object({
+  text: noteText.optional(),
+  scope: noteScope.optional(),
+})

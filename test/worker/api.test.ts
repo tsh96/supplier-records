@@ -1,6 +1,6 @@
 import type { Book } from '../../shared/books.ts'
 import type { Account, AccountsResponse, LedgerPage, LedgerRecord, Snapshot, WriteResult } from '../../shared/types.ts'
-import { env } from 'cloudflare:test'
+import { createExecutionContext, env } from 'cloudflare:test'
 import { exports } from 'cloudflare:workers'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { tokenProblem } from '../../server/auth.ts'
@@ -973,7 +973,7 @@ describe('a database without its tables', () => {
   function callWith(DB: D1Database, origin = ORIGIN): Promise<Response> {
     return worker.fetch(new Request(`${origin}/api/accounts`, {
       headers: { authorization: `Bearer ${TOKEN}` },
-    }), { ...env, DB })
+    }), { ...env, DB }, createExecutionContext())
   }
 
   // The server logs each failure; keep the test output clean.
