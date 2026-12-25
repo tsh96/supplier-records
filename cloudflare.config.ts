@@ -26,7 +26,7 @@ export default defineConfig({
       // The assistant's Claude API key (README, "Assistant"). Locally it comes from .dev.vars.
       ANTHROPIC_API_KEY: bindings.secret(),
       // The Claude model the assistant runs on.
-      AGENT_MODEL: bindings.text('claude-haiku-5-5'),
+      AGENT_MODEL: bindings.text('claude-sonnet-5-6'),
     },
   },
 })

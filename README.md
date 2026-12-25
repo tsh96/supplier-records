@@ -120,7 +120,7 @@ pnpm cf workers secrets update AUTH_TOKEN --worker account-records
 
 ### 设置
 
-助手用 Claude API（默认模型 `claude-haiku-5-5`，在 `cloudflare.config.ts` 的 `AGENT_MODEL` 里改）。需要在 [Claude Console](https://platform.claude.com) 建一个 API key。没有 key 时其他功能照常，助手会提示 “The assistant isn't set up yet”。
+助手用 Claude API（默认模型 `claude-sonnet-5-6`，在 `cloudflare.config.ts` 的 `AGENT_MODEL` 里改）。需要在 [Claude Console](https://platform.claude.com) 建一个 API key。没有 key 时其他功能照常，助手会提示 “The assistant isn't set up yet”。
 
 本地：把 key 写进 `.dev.vars` 的 `ANTHROPIC_API_KEY=`，再重新运行 `pnpm dev`。
 
@@ -139,7 +139,7 @@ pnpm db:migrate:remote
 ### 需要知道的
 
 - 聊天内容和照片会发送给 Anthropic 的 API。照片在那边保存 90 天，之后助手看不到原图，但聊天里的缩略图还在。
-- 费用按 Claude Console 的用量计费：Haiku 5.5 每 100 万输入 token 0.10 美元，输出 0.50 美元（2026 年 11 月的价格，以官网为准）。
+- 费用按 Claude Console 的用量计费：Sonnet 5.6 每 100 万输入 token 2 美元，输出 10 美元（2026 年 12 月的价格，以官网为准）。
 - 关掉页面后，正在进行的回复还会继续约 30 秒；更长的话，回来时点 **Continue**。
 - Workers 免费版每次请求的 CPU 时间是 10 ms，等 Claude 回复的时间不算在内。如果 `pnpm cf workers tail account-records` 里出现 CPU 超限的错误，需要升级到 Workers Paid。
 

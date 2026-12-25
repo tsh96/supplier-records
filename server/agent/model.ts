@@ -16,7 +16,7 @@ export interface Model {
   upload: (photo: Blob, name: string) => Promise<{ fileId: string, expiresAt: number }>
 }
 
-export const DEFAULT_MODEL = 'claude-haiku-5-5'
+export const DEFAULT_MODEL = 'claude-sonnet-5-6'
 
 /** Photos are kept for the longest the Files API allows: 90 days. */
 const PHOTO_SECONDS = 7_776_000
